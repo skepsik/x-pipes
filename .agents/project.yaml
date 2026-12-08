@@ -1,0 +1,18 @@
+work:
+  epics: issues/epics.md
+  issue: issues/issue-<P>-<K>.md
+  hotfix: issues/issue-hf-<N>.md
+canon: design/
+adapter: ./content-category.md
+status:
+  field: status
+  values: [todo, done]
+branches:
+  main: master
+  epic: epic-<P>
+  epic_from: master
+  task: feat-<P>-<K>
+  task_from: epic-<P>
+  diff_base: epic-<P>
+review:
+  epic: reviews/epic-<P>.md
