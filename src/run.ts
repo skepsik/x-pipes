@@ -66,3 +66,43 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     return await (actor.getSnapshot().output as Out)
   }
 }
+
+export function buildSyncStart<In, Out>(graph: CompiledGraph) {
+  const machineSetup = setup({
+    types: {} as { context: SlotContext; input: unknown },
+  })
+  const steps = graph.steps.map(({ step, edge }, source) => [
+    stateKey(source),
+    machineSetup.createStateConfig({
+      always: {
+        target: stateKey(edge.target),
+        reenter: edge.target === source,
+        actions: machineSetup.assign(({ context }) => ({
+          slot: mapValue(edge, step(context.slot as never)),
+        })),
+      },
+    }),
+  ] as const)
+  const machine = machineSetup.createMachine({
+    context: ({ input }) => ({ slot: input }),
+    initial: {
+      target: stateKey(graph.entry.target),
+      actions: machineSetup.assign(({ context }) => ({ slot: mapValue(graph.entry, context.slot) })),
+    },
+    states: {
+      ...Object.fromEntries(steps),
+      [graph.final]: { type: 'final' },
+    },
+    output: readSlot,
+  })
+
+  return (input: In) => {
+    const actor = createActor(machine, { input })
+    // Ошибку передаём вызывающему из снимка, а не через глобальный обработчик XState.
+    actor.subscribe({ error: () => {} })
+    actor.start()
+    const snapshot = actor.getSnapshot()
+    if (snapshot.status === 'error') throw snapshot.error
+    return snapshot.output as Out
+  }
+}
