@@ -83,8 +83,8 @@ export interface CompiledGraph {
 
 declare const graphTypes: unique symbol
 
-export interface GraphDefinition<In, Out, Sync extends boolean> {
+export type GraphDefinition<In, Out, Sync extends boolean> = {
   readonly sync: Sync
   readonly [definitionGraph]: CompiledGraph
   readonly [graphTypes]?: (input: In) => Out
-}
+} & ([Sync] extends [true] ? unknown : { start: (input: In) => Promise<Awaited<Out>> })
