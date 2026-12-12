@@ -1,6 +1,8 @@
 // review-kept: В diff есть scripts.check в package.json за пределами src/ — это правка вызывающего, уже бывшая в дереве до implement и нужная для обязательного npm run check.
 import { definitionGraph, inBrand, syncBrand } from './symbols.js'
+import { buildStart } from './run.js'
 import type {
+  CompiledGraph,
   Edge,
   EdgeValue,
   GraphDefinition,
@@ -99,16 +101,15 @@ function buildPipe<In extends NoVoid<In>, Out extends NoVoid<Out>, Sync extends 
       return { target, map: edge.map }
     }
 
-    const definition: GraphDefinition<In, Out, Sync> = {
-      sync,
-      [definitionGraph]: {
-        entry: compileEdge(entry),
-        steps: steps.map((node) => ({ step: node.step, edge: compileEdge(node) })),
-        final: 'final',
-      },
+    const graph: CompiledGraph = {
+      entry: compileEdge(entry),
+      steps: steps.map((node) => ({ step: node.step, edge: compileEdge(node) })),
+      final: 'final',
     }
+    const definition = { sync, [definitionGraph]: graph }
+    const result = sync ? definition : { ...definition, start: buildStart<In, Out>(graph) }
     closed = true
-    return definition
+    return result as GraphDefinition<In, Out, Sync>
   }
 
   return { ...buildTail<In>(entry), place, compile }
