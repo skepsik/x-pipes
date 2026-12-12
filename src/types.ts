@@ -87,4 +87,5 @@ export type GraphDefinition<In, Out, Sync extends boolean> = {
   readonly sync: Sync
   readonly [definitionGraph]: CompiledGraph
   readonly [graphTypes]?: (input: In) => Out
-} & ([Sync] extends [true] ? unknown : { start: (input: In) => Promise<Awaited<Out>> })
+  start: (input: In) => [Sync] extends [true] ? Out : Promise<Awaited<Out>>
+}

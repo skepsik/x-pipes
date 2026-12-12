@@ -160,8 +160,121 @@ test('Одно определение запускает независимые 
   assert.equal(await first, 10)
 })
 
-test('Синхронное определение не получает start', () => {
+test('Синхронный выход без шага возвращает вход или результат map', () => {
   const graph = pipe({ sync: true })
   graph.end()
-  assert.equal('start' in graph.compile(), false)
+  const input = { n: 7 }
+  assert.equal(graph.compile().start(input), input)
+
+  const mapped = pipe({ sync: true })
+  mapped.end(String)
+  assert.equal(mapped.compile().start(7), '7')
+})
+
+test('Синхронные шаги передают результат по цепочке в стеке start', () => {
+  const graph = pipe({ sync: true })
+  const input = {}
+  let output
+  graph.then((value) => {
+    assert.equal(value, input)
+    return { ...value, a: 1 }
+  }).then((value) => {
+    assert.deepEqual(value, { a: 1 })
+    return { ...value, b: 2 }
+  }).then((value) => {
+    assert.deepEqual(value, { a: 1, b: 2 })
+    output = { ...value, c: 3 }
+    return output
+  }).end()
+
+  const result = graph.compile().start(input)
+  assert.deepEqual(result, { a: 1, b: 2, c: 3 })
+  assert.equal(result, output)
+})
+
+test('Синхронный шаг передаёт промис async-функции без ожидания', () => {
+  const graph = pipe({ sync: true })
+  graph.then(async (n) => n + 1).then((value) => {
+    assert.ok(value instanceof Promise)
+    return 'ok'
+  }).end()
+
+  assert.equal(graph.compile().start(7), 'ok')
+})
+
+test('Отклонённый промис остаётся значением синхронного ребра и выхода', async () => {
+  const graph = pipe({ sync: true })
+  const reason = {}
+  let result
+  let handled
+  let thenCalls = 0
+  graph.then(() => {
+    result = Promise.reject(reason)
+    handled = result.catch((error) => assert.equal(error, reason))
+    result.then = (...args) => {
+      thenCalls += 1
+      return Promise.prototype.then.call(result, ...args)
+    }
+    return result
+  }).then((value) => {
+    assert.equal(value, result)
+    return 'ok'
+  }).end()
+  assert.equal(graph.compile().start(undefined), 'ok')
+
+  const identity = pipe({ sync: true })
+  identity.end()
+  assert.equal(identity.compile().start(result), result)
+  await handled
+  assert.equal(thenCalls, 0)
+})
+
+test('Синхронный start бросает исключение шага или map', () => {
+  const reason = {}
+  for (const assemble of [
+    (graph, fail) => graph.then(fail).end(),
+    (graph, fail) => graph.end(fail),
+    (graph, fail) => graph.then((value) => value).end(fail),
+  ]) {
+    const graph = pipe({ sync: true })
+    assemble(graph, () => { throw reason })
+    const { start } = graph.compile()
+    assert.throws(() => start(1), (error) => error === reason)
+  }
+})
+
+test('Синхронное саморебро снова вызывает шаг до микрозадачи', () => {
+  const graph = pipe({ sync: true })
+  const reason = {}
+  const inputs = []
+  let microtaskRan = false
+  const place = graph.place((n) => {
+    assert.equal(microtaskRan, false)
+    inputs.push(n)
+    if (inputs.length === 2) throw reason
+    return n + 1
+  })
+  graph.to(place)
+  place.to(place, (n) => n * 2)
+
+  const { start } = graph.compile()
+  queueMicrotask(() => { microtaskRan = true })
+  assert.throws(() => start(3), (error) => error === reason)
+  assert.deepEqual(inputs, [3, 8])
+})
+
+test('Вложенный синхронный start использует отдельный слот и тот же объект входа', () => {
+  const graph = pipe({ sync: true })
+  const shared = { n: 0 }
+  graph.then((value) => {
+    assert.equal(value, shared)
+    return { n: ++value.n }
+  }).then((value) => {
+    if (value.n === 1) assert.deepEqual(start(shared), { n: 2 })
+    return value
+  }).end()
+
+  const { start } = graph.compile()
+  assert.deepEqual(start(shared), { n: 1 })
+  assert.equal(shared.n, 2)
 })
