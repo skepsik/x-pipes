@@ -1,4 +1,3 @@
-// review-kept: В diff есть scripts.check в package.json за пределами src/ — это правка вызывающего, уже бывшая в дереве до implement и нужная для обязательного npm run check.
 import { definitionGraph, inBrand, syncBrand } from './symbols.js'
 import { buildStart, buildSyncStart } from './run.js'
 import type {
