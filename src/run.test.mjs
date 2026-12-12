@@ -9,16 +9,23 @@ test('Выход без шага сдаёт значение слота', async 
 
   const identity = pipe()
   identity.end()
-  const { start } = identity.compile()
+  const definition = identity.compile()
+  assert.equal('transition' in definition, false)
+  const { start } = definition
   const value = { n: 1 }
   const reason = {}
-  assert.equal(await start(7), 7)
+  const result = start(7)
+  assert.ok(result instanceof Promise)
+  assert.equal(await result, 7)
   assert.equal(await start(Promise.resolve(value)), value)
   await assert.rejects(start(Promise.reject(reason)), (error) => error === reason)
 
   const thenable = pipe()
   thenable.end(() => ({ then: (resolve) => resolve(7) }))
   assert.equal(await thenable.compile().start(undefined), 7)
+
+  const nonCallableThen = { then: 7 }
+  assert.equal(await start(nonCallableThen), nonCallableThen)
 })
 
 test('Первое ребро пишет вход, следующие переходят после ожидания шага', async () => {
@@ -164,7 +171,9 @@ test('Синхронный выход без шага возвращает вх�
   const graph = pipe({ sync: true })
   graph.end()
   const input = { n: 7 }
-  assert.equal(graph.compile().start(input), input)
+  const definition = graph.compile()
+  assert.equal('transition' in definition, false)
+  assert.equal(definition.start(input), input)
 
   const mapped = pipe({ sync: true })
   mapped.end(String)
@@ -192,14 +201,17 @@ test('Синхронные шаги передают результат по ц�
   assert.equal(result, output)
 })
 
-test('Синхронный шаг передаёт промис async-функции без ожидания', () => {
+test('Синхронный шаг передаёт промис async-функции без ожидания', async () => {
   const graph = pipe({ sync: true })
+  let received
   graph.then(async (n) => n + 1).then((value) => {
     assert.ok(value instanceof Promise)
+    received = value
     return 'ok'
   }).end()
 
   assert.equal(graph.compile().start(7), 'ok')
+  assert.equal(await received, 8)
 })
 
 test('Отклонённый промис остаётся значением синхронного ребра и выхода', async () => {
