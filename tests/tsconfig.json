@@ -4,5 +4,5 @@
     "rootDir": ".",
     "noEmit": true
   },
-  "include": ["*.test.ts"]
+  "include": ["*.types.ts"]
 }
