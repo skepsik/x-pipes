@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { pipe } from '../dist/index.js'
+import { pipe } from 'x-pipes'
 
-test('Выход без шага сдаёт значение слота', async () => {
+test('Выход без действий разрешает промис значением слота', async () => {
   const mapped = pipe()
-  mapped.end(String)
+  mapped.map(String).end()
   assert.equal(await mapped.compile().start(7), '7')
 
   const identity = pipe()
@@ -19,82 +19,98 @@ test('Выход без шага сдаёт значение слота', async 
   assert.equal(await result, 7)
   assert.equal(await start(Promise.resolve(value)), value)
   await assert.rejects(start(Promise.reject(reason)), (error) => error === reason)
-
-  const thenable = pipe()
-  thenable.end(() => ({ then: (resolve) => resolve(7) }))
-  assert.equal(await thenable.compile().start(undefined), 7)
+  await assert.rejects(start({ get then() { throw reason } }), (error) => error === reason)
+  assert.equal(await start({ then: (resolve) => resolve(7) }), 7)
 
   const nonCallableThen = { then: 7 }
   assert.equal(await start(nonCallableThen), nonCallableThen)
 })
 
-test('Первое ребро пишет вход, следующие переходят после ожидания шага', async () => {
+test('Мапперы выполняются по порядку, действие получает промис, его результат ожидается', async () => {
   const calls = []
   const graph = pipe()
-  const first = graph.place((n) => {
-    calls.push(['first', n])
-    return n + 1
-  })
-  graph.to(first, (n) => {
-    calls.push(['entry', n])
-    return n * 2
-  })
-  first.then(async (n) => {
-    calls.push(['second', n])
-    return n + 1
-  }).then((n) => {
-    calls.push(['third', n])
-    return n
+  const input = Promise.resolve(4)
+  const mapped = Promise.resolve(8)
+  let release
+  const result = new Promise((resolve) => { release = resolve })
+  graph.map((value) => {
+    calls.push('first map')
+    assert.equal(value, input)
+    return mapped
+  }).map((value) => {
+    calls.push('second map')
+    assert.equal(value, mapped)
+    return value
+  }).then((value) => {
+    calls.push('action')
+    assert.equal(value, mapped)
+    return result
+  }).map((value) => {
+    calls.push('final map')
+    assert.equal(value, 9)
+    return Promise.resolve(10)
   }).end()
 
   const { start } = graph.compile()
   assert.deepEqual(calls, [])
-  const result = start(4)
-  assert.deepEqual(calls, [['entry', 4], ['first', 8]])
-  assert.equal(await result, 10)
-  assert.deepEqual(calls, [['entry', 4], ['first', 8], ['second', 9], ['third', 10]])
+  const run = start(input)
+  assert.deepEqual(calls, ['first map', 'second map', 'action'])
+  release(9)
+  assert.equal(await run, 10)
+  assert.deepEqual(calls, ['first map', 'second map', 'action', 'final map'])
 })
 
-test('Ожидание шага читает then результата один раз перед end(map)', async () => {
+test('Начальное ребро передаёт исходный промис адресуемому узлу', async () => {
+  const graph = pipe()
+  const input = Promise.resolve(1)
+  const node = graph.node((value) => {
+    assert.equal(value, input)
+    return value
+  })
+  graph.to(node)
+  node.end()
+  assert.equal(await graph.compile().start(input), 1)
+})
+
+test('Повторное чтение then при разрешении промиса адаптера может отклонить прогон', async () => {
+  const reason = {}
   let reads = 0
   const value = {
     get then() {
       reads += 1
-      if (reads > 1) throw new Error('Повторное чтение then')
+      if (reads > 1) throw reason
       return undefined
     },
   }
   const graph = pipe()
-  graph.then(() => value).end((result) => {
-    assert.equal(result, value)
-    return 'ok'
-  })
+  graph.then(() => value).map(() => assert.fail('Вызван маппер')).end()
 
-  assert.equal(await graph.compile().start(undefined), 'ok')
-  assert.equal(reads, 1)
+  await assert.rejects(graph.compile().start(), (error) => error === reason)
+  assert.equal(reads, 2)
 })
 
-test('Ожидание слота не вызывает собственный then нативного промиса', async () => {
-  const input = Promise.resolve(7)
-  input.then = () => { throw new Error('Вызван собственный then') }
-  const graph = pipe()
-  graph.end()
-
-  assert.equal(await graph.compile().start(input), 7)
-})
-
-test('Ожидание возврата шага не вызывает собственный then нативного промиса', async () => {
+test('await в адаптере действия не вызывает собственный then нативного промиса', async () => {
   const result = Promise.resolve(7)
   result.then = () => { throw new Error('Вызван собственный then') }
   const graph = pipe()
-  graph.then(() => result).end((n) => n + 1)
+  graph.then(() => result).map((n) => n + 1).end()
 
-  assert.equal(await graph.compile().start(undefined), 8)
+  assert.equal(await graph.compile().start(), 8)
 })
 
-test('Отказом шага становится его исключение или его промис, не входной промис', async () => {
+test('Финальный слот разрешает промис по фактическому then значения', async () => {
   const reason = {}
-  for (const step of [
+  const input = Promise.resolve(7)
+  input.then = () => { throw reason }
+  const graph = pipe()
+  graph.end()
+
+  await assert.rejects(graph.compile().start(input), (error) => error === reason)
+})
+
+test('Отказом действия становится его исключение или его промис, не входной промис', async () => {
+  const reason = {}
+  for (const action of [
     () => { throw reason },
     () => Promise.reject(reason),
   ]) {
@@ -107,42 +123,59 @@ test('Отказом шага становится его исключение �
       return Promise.prototype.then.call(input, ...args)
     }
 
-    let called = false
     graph.then((value) => {
       assert.equal(value, input)
-      return step()
-    }).then(() => { called = true }).end()
+      return action()
+    })
+      .map(() => assert.fail('Вызван маппер'))
+      .then(() => assert.fail('Вызвано следующее действие'))
+      .end()
     await assert.rejects(graph.compile().start(input), (error) => error === reason)
     assert.equal(thenCalls, 0)
-    assert.equal(called, false)
   }
 })
 
-test('Исключение map отклоняет промис и не запускает шаг цели', async () => {
+test('Бросок маппера пропускает оставшиеся мапперы и действие цели', async () => {
   const reason = {}
   for (const useEntry of [true, false]) {
     const graph = pipe()
-    let called = false
-    const target = graph.place(() => { called = true })
+    const target = graph.node(() => assert.fail('Вызвано действие цели'))
     target.end()
     const source = useEntry ? graph : graph.then((n) => n)
-    source.to(target, () => { throw reason })
+    source.map(() => { throw reason }).map(() => assert.fail('Вызван следующий маппер')).to(target)
     await assert.rejects(graph.compile().start(1), (error) => error === reason)
-    assert.equal(called, false)
   }
 })
 
-test('Саморебро заново вызывает шаг со значением перехода', async () => {
+test('Сходящееся обратное ребро снова вызывает первый узел с новым входом', async () => {
   const graph = pipe()
-  const reason = {}
   const inputs = []
-  const place = graph.place((n) => {
+  const reason = {}
+  const first = graph.node((n) => {
     inputs.push(n)
     if (inputs.length === 2) throw reason
     return n + 1
   })
-  graph.to(place)
-  place.to(place, (n) => n * 2)
+  const second = graph.node((n) => n * 2)
+  graph.to(first)
+  first.to(second)
+  second.map((n) => n + 3).to(first)
+
+  await assert.rejects(graph.compile().start(3), (error) => error === reason)
+  assert.deepEqual(inputs, [3, 11])
+})
+
+test('Саморебро заново вызывает действие со значением перехода', async () => {
+  const graph = pipe()
+  const reason = {}
+  const inputs = []
+  const node = graph.node((n) => {
+    inputs.push(n)
+    if (inputs.length === 2) throw reason
+    return n + 1
+  })
+  graph.to(node)
+  node.map((n) => n * 2).to(node)
 
   await assert.rejects(graph.compile().start(3), (error) => error === reason)
   assert.deepEqual(inputs, [3, 8])
@@ -165,128 +198,7 @@ test('Одно определение запускает независимые 
   assert.equal(await second, 20)
   releases[0]()
   assert.equal(await first, 10)
-})
-
-test('Синхронный выход без шага возвращает вход или результат map', () => {
-  const graph = pipe({ sync: true })
-  graph.end()
-  const input = { n: 7 }
-  const definition = graph.compile()
-  assert.equal('transition' in definition, false)
-  assert.equal(definition.start(input), input)
-
-  const mapped = pipe({ sync: true })
-  mapped.end(String)
-  assert.equal(mapped.compile().start(7), '7')
-})
-
-test('Синхронные шаги передают результат по цепочке в стеке start', () => {
-  const graph = pipe({ sync: true })
-  const input = {}
-  let output
-  graph.then((value) => {
-    assert.equal(value, input)
-    return { ...value, a: 1 }
-  }).then((value) => {
-    assert.deepEqual(value, { a: 1 })
-    return { ...value, b: 2 }
-  }).then((value) => {
-    assert.deepEqual(value, { a: 1, b: 2 })
-    output = { ...value, c: 3 }
-    return output
-  }).end()
-
-  const result = graph.compile().start(input)
-  assert.deepEqual(result, { a: 1, b: 2, c: 3 })
-  assert.equal(result, output)
-})
-
-test('Синхронный шаг передаёт промис async-функции без ожидания', async () => {
-  const graph = pipe({ sync: true })
-  let received
-  graph.then(async (n) => n + 1).then((value) => {
-    assert.ok(value instanceof Promise)
-    received = value
-    return 'ok'
-  }).end()
-
-  assert.equal(graph.compile().start(7), 'ok')
-  assert.equal(await received, 8)
-})
-
-test('Отклонённый промис остаётся значением синхронного ребра и выхода', async () => {
-  const graph = pipe({ sync: true })
-  const reason = {}
-  let result
-  let handled
-  let thenCalls = 0
-  graph.then(() => {
-    result = Promise.reject(reason)
-    handled = result.catch((error) => assert.equal(error, reason))
-    result.then = (...args) => {
-      thenCalls += 1
-      return Promise.prototype.then.call(result, ...args)
-    }
-    return result
-  }).then((value) => {
-    assert.equal(value, result)
-    return 'ok'
-  }).end()
-  assert.equal(graph.compile().start(undefined), 'ok')
-
-  const identity = pipe({ sync: true })
-  identity.end()
-  assert.equal(identity.compile().start(result), result)
-  await handled
-  assert.equal(thenCalls, 0)
-})
-
-test('Синхронный start бросает исключение шага или map', () => {
-  const reason = {}
-  for (const assemble of [
-    (graph, fail) => graph.then(fail).end(),
-    (graph, fail) => graph.end(fail),
-    (graph, fail) => graph.then((value) => value).end(fail),
-  ]) {
-    const graph = pipe({ sync: true })
-    assemble(graph, () => { throw reason })
-    const { start } = graph.compile()
-    assert.throws(() => start(1), (error) => error === reason)
-  }
-})
-
-test('Синхронное саморебро снова вызывает шаг до микрозадачи', () => {
-  const graph = pipe({ sync: true })
-  const reason = {}
-  const inputs = []
-  let microtaskRan = false
-  const place = graph.place((n) => {
-    assert.equal(microtaskRan, false)
-    inputs.push(n)
-    if (inputs.length === 2) throw reason
-    return n + 1
-  })
-  graph.to(place)
-  place.to(place, (n) => n * 2)
-
-  const { start } = graph.compile()
-  queueMicrotask(() => { microtaskRan = true })
-  assert.throws(() => start(3), (error) => error === reason)
-  assert.deepEqual(inputs, [3, 8])
-})
-
-test('Вложенный синхронный start использует отдельный слот и тот же объект входа', () => {
-  const graph = pipe({ sync: true })
-  const shared = { n: 0 }
-  graph.then((value) => {
-    assert.equal(value, shared)
-    return { n: ++value.n }
-  }).then((value) => {
-    if (value.n === 1) assert.deepEqual(start(shared), { n: 2 })
-    return value
-  }).end()
-
-  const { start } = graph.compile()
-  assert.deepEqual(start(shared), { n: 1 })
-  assert.equal(shared.n, 2)
+  const third = start(shared)
+  releases[2]()
+  assert.equal(await third, 30)
 })

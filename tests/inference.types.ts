@@ -1,37 +1,10 @@
-export {}
+import { pipe } from 'x-pipes'
+import type { Source } from 'x-pipes'
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
   ? true
   : false
 type Expect<T extends true> = T
-
-declare function pipe<In, Out>(): Pipe<In, Out, false>
-declare function pipe<In, Out>(opts: { sync: true }): Pipe<In, Out, true>
-
-type EdgeValue<R, Sync extends boolean> = [Sync] extends [true] ? R : Awaited<R>
-
-declare const syncBrand: unique symbol
-
-interface Source<Src, Out, Sync extends boolean> {
-  map: <R>(fn: (value: Src) => R) => Source<R, Out, Sync>
-  then: <R>(action: (value: Src) => R) => Source<EdgeValue<R, Sync>, Out, Sync>
-  to: <S, R>(target: Node<Src, S, R, Sync>) => void
-  end: [Src] extends [Out] ? () => void : unknown
-}
-
-interface Node<In, Src, Out, Sync extends boolean> extends Source<Src, Out, Sync> {
-  readonly in: (value: In) => void
-  readonly [syncBrand]: Sync
-}
-
-interface Pipe<In, Out, Sync extends boolean> extends Source<In, Out, Sync> {
-  node: <P, R>(action: (value: P) => R) => Node<P, EdgeValue<R, Sync>, Out, Sync>
-  compile: () => Machine<In, Out, Sync>
-}
-
-interface Machine<In, Out, Sync extends boolean> {
-  start: (input: In) => [Sync] extends [true] ? Out : Promise<Awaited<Out>>
-}
 
 declare function extractOrder(raw: { text: string }): { name: string };
 declare function saveOrder(order: { name: string }): Promise<{ id: string }>;
@@ -99,7 +72,7 @@ declare function onlyString(s: string): string;
 
   g.map((src) => ({ name: src.text })).to(
     g.node((user) => {
-      type PlaceInput = Expect<Equal<typeof user, { name: string }>>
+      type NodeInput = Expect<Equal<typeof user, { name: string }>>
       return user.name
     }),
   )
@@ -120,13 +93,23 @@ declare function onlyString(s: string): string;
 }
 
 {
-  const g = pipe<number, string>({ sync: true })
+  const g = pipe<number, string>()
   const source = Math.random() < 0.5 ? g.map((x) => String(x)) : g.map((x) => x)
   type End = Expect<Equal<typeof source.end, unknown>>
-  // @ts-expect-error — в одной ветке Source<number, string, true> не допускает end()
+  // @ts-expect-error — в одной ветке Source<number, string> не допускает end()
   source.end()
-  const result: string = g.compile().start(42)
 }
+
+declare const stringSource: Source<string, string>
+declare const numberSource: Source<number, number>
+declare const incompatibleSource: Source<string, number>
+
+const compatibleUnion = Math.random() < 0.5 ? stringSource : numberSource
+compatibleUnion.end()
+
+const incompatibleUnion = Math.random() < 0.5 ? stringSource : incompatibleSource
+// @ts-expect-error — один из источников несовместим со своим Out
+incompatibleUnion.end()
 
 {
   const g = pipe<number, string>()

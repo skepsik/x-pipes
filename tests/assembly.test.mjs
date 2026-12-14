@@ -1,22 +1,23 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { pipe } from '../dist/index.js'
+import { pipe } from 'x-pipes'
 
-test('Чужое место не тратит продолжение хвоста', () => {
+test('Отказ перехода в чужой узел не тратит точку продолжения', async () => {
   const graph = pipe()
-  const own = graph.place((value) => value)
-  const foreign = pipe().place((value) => value)
+  const own = graph.node((value) => value * 2)
+  const foreign = pipe().node((value) => value)
+  const mapped = graph.map((value) => value + 1)
 
-  assert.throws(() => graph.to(foreign))
+  assert.throws(() => mapped.to(foreign))
 
-  graph.to(own)
   own.end()
-  assert.doesNotThrow(() => graph.compile())
+  mapped.to(own)
+  assert.equal(await graph.compile().start(3), 8)
 })
 
-test('Оборванное недостижимое место можно продолжить после отказа compile', () => {
+test('Оборванное ребро недостижимого узла можно закрыть после отказа compile', () => {
   const graph = pipe()
-  const unreachable = graph.place((value) => value)
+  const unreachable = graph.node((value) => value).map(String)
   graph.end()
 
   assert.throws(() => graph.compile())
@@ -27,72 +28,70 @@ test('Оборванное недостижимое место можно про
 
 test('Второй to бросает и сохраняет первое ребро', async () => {
   const graph = pipe()
-  const first = graph.place(() => 'first')
-  const second = graph.place(() => 'second')
+  const first = graph.node(() => 'first')
+  const second = graph.node(() => 'second')
   graph.to(first)
 
   assert.throws(() => graph.to(second))
 
   first.end()
   second.end()
-  assert.equal(await graph.compile().start(undefined), 'first')
+  assert.equal(await graph.compile().start(), 'first')
 })
 
-test('Второй g.then бросает, а первый хвост можно продолжить', async () => {
+test('Повторный коннектор после map или then бросает, оставляя новую точку доступной', async () => {
   const graph = pipe()
-  const tail = graph.then((n) => n + 1)
+  const mapped = graph.map((n) => n + 1)
+  const source = mapped.then((n) => n * 2)
 
-  assert.throws(() => graph.then((n) => n + 10))
+  for (const used of [graph, mapped]) {
+    assert.throws(() => used.map((n) => n))
+    assert.throws(() => used.then((n) => n))
+    assert.throws(() => used.end())
+  }
 
-  tail.end()
-  assert.equal(await graph.compile().start(7), 8)
-})
-
-test('Второй place.then бросает, а первый хвост можно продолжить', async () => {
-  const graph = pipe()
-  const place = graph.place((n) => n + 1)
-  graph.to(place)
-  const tail = place.then((n) => n * 2)
-
-  assert.throws(() => place.then((n) => n * 10))
-
-  tail.end()
+  source.end()
+  assert.throws(() => source.end())
   assert.equal(await graph.compile().start(7), 16)
 })
 
-test('Входной хвост можно продолжить после отказа compile', () => {
+test('Незакрытое входное ребро можно продолжить после отказа compile', () => {
   const graph = pipe()
 
   assert.throws(() => graph.compile())
 
-  graph.end()
+  const mapped = graph.map(String)
+  assert.throws(() => graph.compile())
+
+  mapped.end()
   assert.doesNotThrow(() => graph.compile())
 })
 
 test('Саморебро закрывает граф без end', () => {
   const graph = pipe()
-  const place = graph.place((n) => n)
-  graph.to(place)
-  place.to(place)
+  const node = graph.node((n) => n)
+  graph.to(node)
+  node.to(node)
 
   assert.doesNotThrow(() => graph.compile())
 })
 
 test('in не тратит продолжение и доступен после закрытия графа', () => {
   const graph = pipe()
-  const place = graph.place((n) => n)
-  graph.to(place)
+  const node = graph.node((n) => n)
+  graph.to(node)
 
-  assert.doesNotThrow(() => place.in(7))
+  assert.doesNotThrow(() => node.in(7))
   assert.throws(() => graph.compile())
 
-  place.end()
+  node.end()
   graph.compile()
 
-  assert.doesNotThrow(() => place.in(7))
-  assert.throws(() => graph.place((n) => n))
-  assert.throws(() => place.then((n) => n))
-  assert.throws(() => place.to(place))
-  assert.throws(() => place.end())
+  assert.doesNotThrow(() => node.in(7))
+  assert.throws(() => graph.node((n) => n))
+  assert.throws(() => node.map((n) => n))
+  assert.throws(() => node.then((n) => n))
+  assert.throws(() => node.to(node))
+  assert.throws(() => node.end())
   assert.throws(() => graph.compile())
 })
