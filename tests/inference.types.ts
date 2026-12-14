@@ -95,7 +95,11 @@ declare function onlyString(s: string): string;
 {
   const g = pipe<number, string>()
   const source = Math.random() < 0.5 ? g.map((x) => String(x)) : g.map((x) => x)
-  type End = Expect<Equal<typeof source.end, unknown>>
+  type End = Expect<Equal<typeof source.end, (() => void) | {
+    readonly error: 'Source output is incompatible with graph output'
+    readonly actual: number
+    readonly expected: string
+  }>>
   // @ts-expect-error — в одной ветке Source<number, string> не допускает end()
   source.end()
 }

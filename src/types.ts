@@ -2,7 +2,13 @@ export interface Source<Src, Out> {
   map: <R>(fn: (value: Src) => R) => Source<R, Out>
   then: <R>(action: (value: Src) => R) => Source<Awaited<R>, Out>
   to: <S, R>(target: Node<Src, S, R>) => void
-  end: [Src] extends [Out] ? () => void : unknown
+  end: [Src] extends [Out]
+    ? () => void
+    : {
+        readonly error: 'Source output is incompatible with graph output'
+        readonly actual: Src
+        readonly expected: Out
+      }
 }
 
 export interface Node<In, Src, Out> extends Source<Src, Out> {
