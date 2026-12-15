@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { pipe } from 'x-pipes'
+import { pipe, PipeError } from 'x-pipes'
 
 test('Выход без действий разрешает промис значением слота', async () => {
   const mapped = pipe()
@@ -136,15 +136,35 @@ test('Отказом действия становится его исключе
 })
 
 test('Бросок маппера пропускает оставшиеся мапперы и действие цели', async () => {
-  const reason = {}
-  for (const useEntry of [true, false]) {
-    const graph = pipe()
-    const target = graph.node(() => assert.fail('Вызвано действие цели'))
-    target.end()
-    const source = useEntry ? graph : graph.then((n) => n)
-    source.map(() => { throw reason }).map(() => assert.fail('Вызван следующий маппер')).to(target)
-    await assert.rejects(graph.compile().start(1), (error) => error === reason)
+  for (const reason of [undefined, null, {}, new PipeError('mapper')]) {
+    for (const useEntry of [true, false]) {
+      const graph = pipe()
+      let calls = 0
+      const target = graph.node(() => { calls += 1 })
+      target.end()
+      const source = useEntry ? graph : graph.then((n) => n)
+      source.map(() => { throw reason }).map(() => { calls += 1 }).to(target)
+      await assert.rejects(graph.compile().start(1), (error) => Object.is(error, reason))
+      assert.equal(calls, 0)
+    }
   }
+})
+
+test('Два параллельных прогона сохраняют свои причины в обратном порядке завершения', async () => {
+  const graph = pipe()
+  graph.then((result) => result).end()
+  const { start } = graph.compile()
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const reason = {}
+  const firstRun = start(first.promise)
+  const secondRun = start(second.promise)
+
+  second.reject(undefined)
+  await assert.rejects(secondRun, (error) => Object.is(error, undefined))
+  first.reject(reason)
+  await assert.rejects(firstRun, (error) => Object.is(error, reason))
+  assert.equal(await start(1), 1)
 })
 
 test('Сходящееся обратное ребро снова вызывает первый узел с новым входом', async () => {

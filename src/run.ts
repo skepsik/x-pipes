@@ -1,15 +1,44 @@
 import { createActor, fromPromise, setup } from 'xstate'
-import type { CompiledGraph, Edge } from './types.js'
+import { PipeEngineError } from './errors.js'
+import type { CompiledGraph, Edge, Operation } from './types.js'
 
-type SlotContext = { slot: unknown }
+type RunState = { failure?: { reason: unknown } }
+type SlotContext = { slot: unknown; run: RunState }
 
 function stateKey(target: Edge['target']) {
   return target === 'final' ? target : `step-${target}`
 }
 
-function mapValue({ mappers }: Edge, value: unknown) {
-  for (const map of mappers) value = map(value as never)
+function abortTransition(): never {
+  throw new Error('Pipeline transition aborted')
+}
+
+function mapValue({ mappers }: Edge, value: unknown, run: RunState) {
+  for (const map of mappers) {
+    if (run.failure) abortTransition()
+    try {
+      value = map(value as never)
+    } catch (reason) {
+      run.failure ??= { reason }
+      abortTransition()
+    }
+  }
   return value
+}
+
+function runAction(action: Operation, { slot, run }: SlotContext) {
+  const result = (async () => {
+    if (run.failure) abortTransition()
+    try {
+      return await action(slot as never)
+    } catch (reason) {
+      run.failure ??= { reason }
+      throw reason
+    }
+  })()
+  // Подписка на тот же промис ловит отказ при повторном разрешении результата.
+  void result.catch((reason: unknown) => { run.failure ??= { reason } })
+  return result
 }
 
 function readSlot({ context }: { context: SlotContext }) {
@@ -19,10 +48,10 @@ function readSlot({ context }: { context: SlotContext }) {
 export function buildStart<In, Out>(graph: CompiledGraph) {
   const actors = Object.fromEntries(graph.steps.map(({ action }, key) => [
     stateKey(key),
-    fromPromise(async ({ input }) => await action(input as never)),
+    fromPromise(({ input }: { input: SlotContext }) => runAction(action, input)),
   ] as const))
   const machineSetup = setup({
-    types: {} as { context: SlotContext; input: unknown },
+    types: {} as { context: SlotContext; input: SlotContext },
     actors,
   })
   const steps = graph.steps.map(({ edge }, source) => [
@@ -30,20 +59,24 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     machineSetup.createStateConfig({
       invoke: {
         src: stateKey(source),
-        input: readSlot,
+        input: ({ context }) => context,
         onDone: {
           target: stateKey(edge.target),
           reenter: edge.target === source,
-          actions: machineSetup.assign(({ event }) => ({ slot: mapValue(edge, event.output) })),
+          actions: machineSetup.assign(({ context, event }) => ({
+            slot: mapValue(edge, event.output, context.run),
+          })),
         },
       },
     }),
   ] as const)
   const machine = machineSetup.createMachine({
-    context: ({ input }) => ({ slot: input }),
+    context: ({ input }) => input,
     initial: {
       target: stateKey(graph.entry.target),
-      actions: machineSetup.assign(({ context }) => ({ slot: mapValue(graph.entry, context.slot) })),
+      actions: machineSetup.assign(({ context }) => ({
+        slot: mapValue(graph.entry, context.slot, context.run),
+      })),
     },
     states: {
       ...Object.fromEntries(steps),
@@ -53,12 +86,53 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
   })
 
   return (input: In) => new Promise<Awaited<Out>>((resolve, reject) => {
-    const actor = createActor(machine, { input })
-    actor.subscribe({
-      // Промис сам разрешает сырое значение из слота, в том числе thenable.
-      complete: () => resolve(actor.getSnapshot().output as Awaited<Out> | PromiseLike<Awaited<Out>>),
-      error: reject,
-    })
-    actor.start()
+    const run: RunState = {}
+    let stop: (() => void) | undefined
+    let failed = false
+
+    function onError(cause: unknown) {
+      if (failed) return
+      failed = true
+      run.failure ??= { reason: new PipeEngineError('start', cause) }
+      reject(run.failure.reason)
+      try {
+        stop?.()
+      } catch {
+        // Сбой остановки не заменяет уже зарегистрированный отказ.
+      }
+    }
+
+    try {
+      const actor = createActor(machine, { input: { slot: input, run } })
+      stop = () => { actor.stop() }
+      let starting = true
+      let completed = false
+
+      function complete() {
+        if (failed) return
+        let output: unknown
+        try {
+          output = actor.getSnapshot().output
+        } catch (cause) {
+          onError(cause)
+          return
+        }
+        resolve(output as Awaited<Out> | PromiseLike<Awaited<Out>>)
+      }
+
+      actor.subscribe({
+        complete() {
+          if (starting) completed = true
+          else complete()
+        },
+        error: onError,
+      })
+      if (failed) return
+      actor.start()
+      starting = false
+      if (completed) complete()
+    } catch (cause) {
+      onError(cause)
+    }
   })
 }

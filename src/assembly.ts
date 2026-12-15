@@ -1,4 +1,5 @@
 import { buildStart } from './run.js'
+import { PipeEngineError } from './errors.js'
 import type { CompiledGraph, Edge, Machine, Node, Operation, Pipe, Source } from './types.js'
 
 type DraftEdge = { mappers: Operation[]; target?: DraftNode | 'final' }
@@ -88,9 +89,13 @@ export function pipe<In, Out>(): Pipe<In, Out> {
       entry: compileEdge(entry),
       steps: nodes.map(({ action, edge }) => ({ action, edge: compileEdge(edge) })),
     }
-    const start = buildStart<In, Out>(graph)
-    closed = true
-    return { start }
+    try {
+      const start = buildStart<In, Out>(graph)
+      closed = true
+      return { start }
+    } catch (cause) {
+      throw new PipeEngineError('compile', cause)
+    }
   }
 
   return { ...buildSource<In>(entry), node, compile }
