@@ -1,100 +1,8 @@
-// Проектные декларации branchBy. Прямые стыки проверяются на типах пакета.
-import type { Source, Node as PackageNode, Pipe } from 'x-pipes'
+import { pipe } from 'x-pipes'
+import type { Node } from 'x-pipes'
 
-type Single<T, All = T> = T extends unknown ? [All] extends [T] ? T : never : never
+type Branch<T, Out> = Node<unknown, T, Out>
 
-// keyof оставляет только ключи, общие для всех вариантов после удаления индексов.
-type KnownKeys<T> = keyof {
-  [K in keyof T as {} extends Record<K, unknown> ? never : K]: T[K]
-}
-
-// Проверяем каждый вариант отдельно, а отвергаем весь тип дискриминатора.
-type IsLiteral<T> = T extends string
-  ? {} extends Record<T, unknown> ? false : true
-  : false
-
-type Leaf<T, P extends string> =
-  [T] extends [object]
-    ? P extends `${infer K}.${infer Rest}`
-      ? K extends '' ? never : K extends KnownKeys<T> & keyof T ? Leaf<T[K], Rest> : never
-      : P extends '' ? never : P extends KnownKeys<T> & keyof T
-        ? false extends IsLiteral<T[P]> ? never : T[P]
-        : never
-    : never
-
-type NarrowAt<T, P extends string, V> = T extends unknown
-  ? P extends `${infer K}.${infer Rest}`
-    ? K extends keyof T
-      ? [NarrowAt<T[K], Rest, V>] extends [never] ? never
-        : T & { [F in K]: NarrowAt<T[F], Rest, V> }
-      : never
-    : P extends keyof T
-      ? V extends T[P] ? T & { [F in P]: V } : never
-      : never
-  : never
-
-type Arm<T, Out, Next> = {
-  map: <R>(fn: (value: T) => R) => Arm<R, Out, Next>
-  to: <S, O>(target: Node<T, S, O>) => Next
-  fail: () => Next
-  end: [T] extends [Out] ? () => Next : Source<T, Out>['end']
-}
-
-type Guard<T> = (value: T) => boolean
-type Guarded<T, Out, Next> = Arm<T, Out, Next> & {
-  andWhen: (fn: Guard<T>) => Guarded<T, Out, Next>
-}
-
-type Exhaustive<Missing> = [Missing] extends [never]
-  ? () => void
-  : {
-      readonly error: 'Non-exhaustive branching'
-      readonly missing: Missing
-    }
-
-// Учитываем литерал дискриминатора, даже при более узком типе аргумента.
-type SelectedLiteral<Kind, Arg> = [Arg] extends [never] ? never
-  : Single<Kind extends unknown ? [Arg] extends [Kind] ? Kind : never : never>
-
-type CaseArm<T, Out, P extends string, Used, V> =
-  Arm<NarrowAt<T, P, V>, Out, NextCase<T, Out, P, Used | V>>
-  & More<T, Out, P, Used | V, V>
-
-type Cases<T, Out, P extends string, Used = never> = {
-  case: <V extends Exclude<Leaf<T, P>, Used>>(
-    ...args: [value: V] & ([SelectedLiteral<Leaf<T, P>, V>] extends [never] ? never : unknown)
-  ) => CaseArm<T, Out, P, Used, SelectedLiteral<Leaf<T, P>, V>>
-}
-
-type NextCase<T, Out, P extends string, Used> = Cases<T, Out, P, Used> & {
-  otherwise: () => Arm<T, Out, void>
-  exhaustive: Exhaustive<Exclude<Leaf<T, P>, Used>>
-}
-
-type More<T, Out, P extends string, Used, V> = {
-  when: (fn: Guard<NarrowAt<T, P, V>>) =>
-    Guarded<NarrowAt<T, P, V>, Out,
-      NextCase<T, Out, P, Used> & More<T, Out, P, Used, V>>
-}
-
-type Branch<T, Out> = {
-  branchBy: <P extends string>(
-    ...args: [path: P] & ([Single<P>] extends [never] ? never : [Leaf<T, P>] extends [never] ? never : unknown)
-  ) => Cases<T, Out, P>
-}
-
-interface Direct<T, Out> extends Source<T, Out> {
-  map: <R>(fn: (value: T) => R) => Direct<R, Out>
-  then: <R>(fn: (value: T) => R) => Direct<Awaited<R>, Out> & Branch<Awaited<R>, Out>
-}
-interface Node<In, Src, Out> extends Direct<Src, Out>, Branch<Src, Out> {
-  readonly in: PackageNode<In, Src, Out>['in']
-}
-interface Graph<In, Out> extends Direct<In, Out> {
-  node: <P, R>(fn: (value: P) => R) => Node<P, Awaited<R>, Out>
-  compile: Pipe<In, Out>['compile']
-}
-declare function pipe<In, Out>(): Graph<In, Out>
 declare function checkIssue(issue: string): Promise<Result>
 type Result =
   | { kind: 'ready'; id: string; round: number }
@@ -104,7 +12,11 @@ function configure(node: Node<string, Result, string>) {
   // @ts-expect-error — в результате действия нет такого поля
   node.branchBy('missing')
   node.branchBy('kind')
-    .case('ready').map(result => result.id).end()
+    .case('ready').map(result => {
+      // @ts-expect-error — в ready отсутствует message
+      result.message
+      return result.id
+    }).end()
     .case('escalate').map(result => result.message).end()
     .exhaustive()
 }
@@ -250,6 +162,32 @@ source.branchBy('common.kind').case('ready').exhaustive()
 const eitherBuilder = Math.random() ? complete : incomplete
 // @ts-expect-error — проверка должна пройти у каждого возможного сборщика
 eitherBuilder.exhaustive()
+
+const firstCase = source.branchBy('common.kind')
+// @ts-expect-error — сначала требуется case
+firstCase.otherwise()
+const openArm = firstCase.case('ready')
+// @ts-expect-error — branchBy есть только на выходе действия
+openArm.branchBy('common.kind')
+// @ts-expect-error — в плече нельзя создать действие
+openArm.then(inspect)
+// @ts-expect-error — when видит только ready
+openArm.when(x => !!x.common.message)
+// @ts-expect-error — when должен вернуть boolean
+openArm.when(x => x.common.id)
+const conditional = openArm.when(x => !!x.common.id)
+// @ts-expect-error — andWhen видит только ready
+conditional.andWhen(x => !!x.common.message)
+// @ts-expect-error — andWhen должен вернуть boolean
+conditional.andWhen(async x => !!x.common.id)
+const mappedArm = conditional.map(x => x.common.id)
+type MappedConnectors = Expect<Equal<keyof typeof mappedArm, 'map' | 'to' | 'end' | 'fail'>>
+const fallbackArm = complete.otherwise()
+const fallbackMapped = fallbackArm.map(x => {
+  type FullResult = Expect<Equal<typeof x, Report>>
+  return x.runId
+})
+type FallbackConnectors = Expect<Equal<keyof typeof fallbackMapped, 'map' | 'to' | 'end' | 'fail'>>
 
 pipe<string, number>().fail()
 pipe<string, number>().then(checkIssue).fail()

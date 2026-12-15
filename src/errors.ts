@@ -14,6 +14,13 @@ export class PipeFailure extends PipeError {
   }
 }
 
+export class PipeRoutingError extends PipeError {
+  constructor(path: string) {
+    super(`No matching branch for ${path}`)
+    this.name = 'PipeRoutingError'
+  }
+}
+
 export class PipeEngineError extends PipeError {
   declare cause: unknown
 

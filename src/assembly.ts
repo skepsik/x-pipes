@@ -1,9 +1,41 @@
 import { buildStart } from './run.js'
 import { PipeEngineError } from './errors.js'
-import type { CompiledGraph, Edge, Machine, Node, Operation, Pipe, Source } from './types.js'
+import type { Branching, CompiledGraph, Edge, Machine, Node, Operation, Pipe, Source } from './types.js'
 
 type DraftEdge = { mappers: Operation[]; target?: DraftNode | 'final' | 'fail' }
-type DraftNode = { action: Operation; edge: DraftEdge }
+type DraftArm = { literal: string; predicates: Operation[]; edge: DraftEdge }
+type DraftBranch = {
+  path: string
+  segments: string[]
+  arms: DraftArm[]
+  fallback?: DraftEdge | 'exhaustive'
+}
+type DraftNode = { action: Operation; continuation: DraftEdge | DraftBranch }
+
+type Point = { validate: () => void; consume: () => void }
+type EdgePoint = {
+  map: (fn: Operation) => void
+  to: (handle: object) => void
+  closeTerminal: (target: 'final' | 'fail') => void
+  close: (target: NonNullable<DraftEdge['target']>) => void
+}
+type BuiltAction<Src, Out> = {
+  target: DraftNode
+  source: Source<Src, Out> & Pick<Node<never, Src, Out>, 'branchBy'>
+}
+
+// В черновике хранятся только операции; сужение и покрытие проверяет фасад.
+type ArmPoint<Next> = {
+  map: (fn: Operation) => ArmPoint<Next>
+  to: (handle: object) => Next
+  end: () => Next
+  fail: () => Next
+}
+type CasePoint = { case: (literal: string) => OpenCase }
+type NextCase = CasePoint & { otherwise: () => ArmPoint<void>; exhaustive: () => void }
+type More = { when: (predicate: Operation) => GuardedArm }
+type OpenCase = ArmPoint<NextCase> & More
+type GuardedArm = ArmPoint<NextCase & More> & { andWhen: (predicate: Operation) => GuardedArm }
 
 export function pipe<In, Out>(): Pipe<In, Out> {
   const entry: DraftEdge = { mappers: [] }
@@ -15,61 +47,192 @@ export function pipe<In, Out>(): Pipe<In, Out> {
     if (closed) throw new Error('Graph is already compiled')
   }
 
-  function buildNode(action: Operation): DraftNode {
-    return { action, edge: { mappers: [] } }
-  }
-
-  function buildSource<Src>(edge: DraftEdge): Source<Src, Out> {
+  function buildPoint(): Point {
     let consumed = false
 
-    function validateSource() {
-      validateOpen()
-      if (consumed) throw new Error('Source has already been used')
+    return {
+      validate() {
+        validateOpen()
+        if (consumed) throw new Error('Source has already been used')
+      },
+      consume() {
+        consumed = true
+      },
     }
+  }
 
-    function closeTerminal(target: 'final' | 'fail') {
-      validateSource()
+  function buildEdgePoint(edge: DraftEdge, point: Point): EdgePoint {
+    function close(target: NonNullable<DraftEdge['target']>) {
       edge.target = target
-      consumed = true
+      point.consume()
     }
 
     return {
-      map: <R>(fn: (value: Src) => R) => {
-        validateSource()
-        const next = buildSource<R>(edge)
+      map(fn: Operation) {
+        point.validate()
         edge.mappers.push(fn)
-        consumed = true
-        return next
+        point.consume()
       },
-      then: <R>(action: (value: Src) => R) => {
-        validateSource()
-        const target = buildNode(action)
-        const next = buildSource<Awaited<R>>(target.edge)
-        nodes.push(target)
-        edge.target = target
-        consumed = true
-        return next
-      },
-      to: (handle) => {
-        validateSource()
+      to(handle: object) {
+        point.validate()
         const target = targets.get(handle)
         if (target === undefined) throw new Error('Target node belongs to another graph')
-        edge.target = target
-        consumed = true
+        close(target)
       },
-      fail: () => closeTerminal('fail'),
-      end: (() => closeTerminal('final')) as Source<Src, Out>['end'],
+      closeTerminal(target: 'final' | 'fail') {
+        point.validate()
+        close(target)
+      },
+      close,
     }
+  }
+
+  function buildArm<Next>(edge: DraftEdge, next: () => Next, point = buildPoint()): ArmPoint<Next> {
+    const connectors = buildEdgePoint(edge, point)
+    return {
+      map: (fn) => {
+        connectors.map(fn)
+        return buildArm(edge, next)
+      },
+      to: (handle) => {
+        connectors.to(handle)
+        return next()
+      },
+      end: () => {
+        connectors.closeTerminal('final')
+        return next()
+      },
+      fail: () => {
+        connectors.closeTerminal('fail')
+        return next()
+      },
+    }
+  }
+
+  function buildBranch(branch: DraftBranch): CasePoint {
+    const literals = new Set<string>()
+
+    function buildCases(point: Point): CasePoint {
+      return {
+        case: (literal) => {
+          point.validate()
+          if (typeof literal !== 'string') throw new Error('Case literal must be a string')
+          if (literals.has(literal)) throw new Error(`Duplicate case literal: ${literal}`)
+          const arm: DraftArm = { literal, predicates: [], edge: { mappers: [] } }
+          const armPoint = buildPoint()
+          literals.add(literal)
+          branch.arms.push(arm)
+          point.consume()
+          return {
+            ...buildArm(arm.edge, buildNextCase, armPoint),
+            when: (predicate) => {
+              armPoint.validate()
+              arm.predicates.push(predicate)
+              armPoint.consume()
+              return buildGuardedArm(arm)
+            },
+          }
+        },
+      }
+    }
+
+    function buildNextCase(point = buildPoint()): NextCase {
+      return {
+        ...buildCases(point),
+        otherwise: () => {
+          point.validate()
+          const edge: DraftEdge = { mappers: [] }
+          branch.fallback = edge
+          point.consume()
+          return buildArm(edge, () => {})
+        },
+        exhaustive: () => {
+          point.validate()
+          branch.fallback = 'exhaustive'
+          point.consume()
+        },
+      }
+    }
+
+    function buildGuardedArm(arm: DraftArm): GuardedArm {
+      const point = buildPoint()
+      return {
+        ...buildArm(arm.edge, () => buildNextGuardedCase(arm.literal), point),
+        andWhen: (predicate) => {
+          point.validate()
+          arm.predicates.push(predicate)
+          point.consume()
+          return buildGuardedArm(arm)
+        },
+      }
+    }
+
+    function buildNextGuardedCase(literal: string): NextCase & More {
+      const point = buildPoint()
+      return {
+        ...buildNextCase(point),
+        when: (predicate) => {
+          point.validate()
+          const arm = { literal, predicates: [predicate], edge: { mappers: [] } }
+          branch.arms.push(arm)
+          point.consume()
+          return buildGuardedArm(arm)
+        },
+      }
+    }
+
+    return buildCases(buildPoint())
+  }
+
+  function buildSource<Src>(edge: DraftEdge, point = buildPoint()): Source<Src, Out> {
+    const connectors = buildEdgePoint(edge, point)
+    return {
+      map: <R>(fn: (value: Src) => R) => {
+        connectors.map(fn)
+        return buildSource<R>(edge)
+      },
+      then: <R>(action: (value: Src) => R) => {
+        point.validate()
+        const { target, source } = buildActionSource<Awaited<R>>(action)
+        connectors.close(target)
+        return source
+      },
+      to: connectors.to,
+      fail: () => connectors.closeTerminal('fail'),
+      end: (() => connectors.closeTerminal('final')) as Source<Src, Out>['end'],
+    }
+  }
+
+  function buildActionSource<Src>(action: Operation): BuiltAction<Src, Out> {
+    const edge: DraftEdge = { mappers: [] }
+    const target: DraftNode = { action, continuation: edge }
+    const point = buildPoint()
+    const branchBy = (path: string) => {
+      point.validate()
+      if (typeof path !== 'string') throw new Error('Branch path must be a string')
+      const segments = path.split('.')
+      if (segments.includes('')) throw new Error('Branch path has an empty segment')
+      const branch: DraftBranch = { path, segments, arms: [] }
+      const cases = buildBranch(branch)
+      target.continuation = branch
+      point.consume()
+      return cases
+    }
+    const source = {
+      ...buildSource<Src>(edge, point),
+      branchBy: branchBy as unknown as Node<never, Src, Out>['branchBy'],
+    }
+    nodes.push(target)
+    return { target, source }
   }
 
   function node<P, R>(action: (value: P) => R): Node<P, Awaited<R>, Out> {
     validateOpen()
-    const target = buildNode(action)
+    const { target, source } = buildActionSource<Awaited<R>>(action)
     const handle: Node<P, Awaited<R>, Out> = {
-      ...buildSource<Awaited<R>>(target.edge),
+      ...source,
       in: (_value) => {},
     }
-    nodes.push(target)
     targets.set(handle, target)
     return handle
   }
@@ -86,9 +249,24 @@ export function pipe<In, Out>(): Pipe<In, Out> {
       return { mappers, target: key }
     }
 
+    function compileBranch({ path, segments, arms, fallback }: DraftBranch): Branching {
+      if (arms.length === 0) throw new Error('Branch has no cases')
+      const compiledArms = arms.map(({ literal, predicates, edge }) => ({
+        literal, predicates, edge: compileEdge(edge),
+      }))
+      if (fallback === undefined) throw new Error('Branch is not complete')
+      return {
+        path, segments, arms: compiledArms,
+        fallback: fallback === 'exhaustive' ? fallback : compileEdge(fallback),
+      }
+    }
+
     const graph: CompiledGraph = {
       entry: compileEdge(entry),
-      steps: nodes.map(({ action, edge }) => ({ action, edge: compileEdge(edge) })),
+      steps: nodes.map(({ action, continuation }) => ({
+        action,
+        continuation: 'path' in continuation ? compileBranch(continuation) : compileEdge(continuation),
+      })),
     }
     try {
       const start = buildStart<In, Out>(graph)

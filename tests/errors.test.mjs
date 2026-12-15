@@ -108,6 +108,57 @@ test('Структурная ошибка остаётся синхронной,
   assert.equal(builds, 2)
 })
 
+test('Конфигурация ветвления использует гварды и assign на упорядоченных invoke.onDone', async (t) => {
+  let config
+  t.mock.method(engine, 'createActor', (machine, options) => {
+    config = machine.config
+    return createActor(machine, options)
+  })
+
+  for (const exhaustive of [false, true]) {
+    const graph = pipe()
+    const source = graph.node(value => value)
+    graph.to(source)
+    const cases = source.branchBy('kind')
+      .case('retry').when(({ n }) => n > 0).map(({ kind, n }) => ({ kind, n: n - 1 })).to(source)
+      .when(() => true).map(() => 'done').end()
+    if (exhaustive) cases.exhaustive()
+    else cases.otherwise().end()
+    assert.equal(await graph.compile().start({ kind: 'retry', n: 1 }), 'done')
+
+    const sourceKey = config.initial.target
+    const state = config.states[sourceKey]
+    assert.deepEqual(Object.keys(config.states), [sourceKey, 'final'])
+    assert.equal(config.always, undefined)
+    assert.equal(state.always, undefined)
+    const transitions = state.invoke.onDone
+    assert.ok(Array.isArray(transitions))
+    assert.equal(transitions.length, 3)
+    assert.equal(transitions[0].target, sourceKey)
+    assert.equal(transitions[0].reenter, true)
+    assert.equal(transitions[1].target, 'final')
+    assert.equal(transitions[2].target, 'final')
+    assert.equal(typeof transitions[0].guard, 'function')
+    assert.equal(typeof transitions[1].guard, 'function')
+    assert.equal(transitions[2].guard, undefined)
+    for (const transition of transitions) assert.equal(transition.actions.type, 'xstate.assign')
+  }
+})
+
+test('Канал ошибки актора не заменяет зарегистрированный отказ гварда с undefined', async (t) => {
+  const cause = new Error('engine cause')
+  t.mock.method(engine, 'createActor', (machine, options) => {
+    const actor = createActor(machine, options)
+    const subscribe = actor.subscribe.bind(actor)
+    actor.subscribe = observer => subscribe({ ...observer, error: () => observer.error(cause) })
+    return actor
+  })
+  const graph = pipe()
+  graph.then(() => ({ kind: 'ready' })).branchBy('kind')
+    .case('ready').when(() => { throw undefined }).end().exhaustive()
+  await assert.rejects(graph.compile().start(), isReason(undefined))
+})
+
 test('Синхронный сбой создания актора отклоняет промис старта', async (t) => {
   const cause = {}
   t.mock.method(engine, 'createActor', (machine, options) => createActor(machine, {
