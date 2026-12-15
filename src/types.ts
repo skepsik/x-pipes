@@ -2,6 +2,7 @@ export interface Source<Src, Out> {
   map: <R>(fn: (value: Src) => R) => Source<R, Out>
   then: <R>(action: (value: Src) => R) => Source<Awaited<R>, Out>
   to: <S, R>(target: Node<Src, S, R>) => void
+  fail: () => void
   end: [Src] extends [Out]
     ? () => void
     : {
@@ -27,7 +28,7 @@ export interface Machine<In, Out> {
 export type Operation = (value: never) => unknown
 
 export interface Edge {
-  readonly target: number | 'final'
+  readonly target: number | 'final' | 'fail'
   readonly mappers: readonly Operation[]
 }
 

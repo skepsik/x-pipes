@@ -9,6 +9,20 @@ type Expect<T extends true> = T
 type PipeArguments = Expect<Equal<Parameters<typeof pipe>, []>>
 
 {
+  const graph = pipe<number, string>()
+  const failed = graph.fail()
+  type Failed = Expect<Equal<typeof failed, void>>
+  // @ts-expect-error — причина поступает с ребра, а не из аргумента
+  graph.fail('reason')
+  // @ts-expect-error — number не входит в string
+  graph.end()
+
+  graph.node((n: number) => n).fail()
+  graph.then((n) => Promise.resolve(n)).fail()
+  graph.map((n) => Promise.resolve(n)).map((value) => ({ value })).fail()
+}
+
+{
   const graph = pipe<void, void>()
   type Graph = Expect<Equal<typeof graph, Pipe<void, void>>>
   const node = graph.node((value: void) => value)

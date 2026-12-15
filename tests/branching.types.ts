@@ -84,7 +84,6 @@ type Branch<T, Out> = {
 }
 
 interface Direct<T, Out> extends Source<T, Out> {
-  fail: () => void
   map: <R>(fn: (value: T) => R) => Direct<R, Out>
   then: <R>(fn: (value: T) => R) => Direct<Awaited<R>, Out> & Branch<Awaited<R>, Out>
 }

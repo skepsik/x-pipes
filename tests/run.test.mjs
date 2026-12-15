@@ -1,6 +1,113 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { pipe, PipeError } from 'x-pipes'
+import { pipe, PipeError, PipeFailure } from 'x-pipes'
+
+test('fail на входе отклоняет промис, сохраняя значение ребра без преобразований', async () => {
+  const graph = pipe()
+  graph.fail()
+  const { start } = graph.compile()
+  const object = {
+    get message() { assert.fail('Прочитано message причины') },
+    get then() { assert.fail('Прочитано then причины') },
+    toString() { assert.fail('Причина приведена к строке') },
+  }
+  for (const cause of ['reason', '', object, undefined, null, false, 0, -0, NaN]) {
+    await assert.rejects(start(cause), (error) => {
+      assert.ok(error instanceof PipeFailure)
+      assert.ok(error instanceof PipeError)
+      assert.equal(error.message, typeof cause === 'string' ? cause : 'Pipeline failed')
+      assert.ok(Object.is(error.cause, cause))
+      return true
+    })
+  }
+})
+
+test('fail после then или to получает завершённый результат действия', async () => {
+  const cause = {}
+  const action = () => Promise.resolve(cause)
+  const inline = pipe()
+  inline.then(action).fail()
+  const named = pipe()
+  const node = named.node(action)
+  named.to(node)
+  node.fail()
+
+  for (const graph of [inline, named]) {
+    await assert.rejects(graph.compile().start('input'), (error) =>
+      error instanceof PipeFailure && Object.is(error.cause, cause))
+  }
+})
+
+test('Мапперы ребра fail идут по порядку и сохраняют в cause сам промис', async () => {
+  for (const useEntry of [true, false]) {
+    const graph = pipe()
+    const calls = []
+    const first = Promise.resolve(7)
+    const last = Promise.resolve(8)
+    last.then = () => assert.fail('Прочитано значение промиса маппера')
+    const source = useEntry ? graph : graph.then((input) => Promise.resolve(input + 1))
+    source.map((value) => {
+      calls.push(value)
+      return first
+    }).map((value) => {
+      calls.push(value)
+      return last
+    }).fail()
+
+    await graph.compile().start(3).then(
+      () => assert.fail('Ожидался отказ'),
+      (error) => {
+        assert.ok(error instanceof PipeFailure)
+        assert.ok(Object.is(error.cause, last))
+      },
+    )
+    assert.deepEqual(calls, [useEntry ? 3 : 4, first])
+  }
+})
+
+test('Бросок маппера сохраняет исходную причину и останавливает цепочку до fail', async () => {
+  for (const useEntry of [true, false]) {
+    const graph = pipe()
+    let calls = 0
+    const source = useEntry ? graph : graph.then((value) => value)
+    source.map(() => { throw undefined }).map(() => { calls += 1 }).fail()
+    await assert.rejects(graph.compile().start(1), (error) => Object.is(error, undefined))
+    assert.equal(calls, 0)
+  }
+})
+
+test('Явные отказы параллельных прогонов сохраняют свои причины', async () => {
+  const graph = pipe()
+  graph.then((pending) => pending).fail()
+  const { start } = graph.compile()
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const seen = []
+  const runs = [first, second].map(({ promise }) => start(promise).then(
+    () => assert.fail('Ожидался отказ'),
+    (error) => { seen.push(error) },
+  ))
+
+  second.resolve(false)
+  await runs[1]
+  first.resolve(undefined)
+  await runs[0]
+  assert.ok(seen.every((error) => error instanceof PipeFailure))
+  assert.notEqual(seen[0], seen[1])
+  assert.deepEqual(seen.map((error) => error.cause), [false, undefined])
+})
+
+test('Бросок PipeFailure сохраняет экземпляр, а fail над ним создаёт новый', async () => {
+  const reason = new PipeFailure('action')
+  const throwing = pipe()
+  throwing.then(() => { throw reason }).fail()
+  await assert.rejects(throwing.compile().start(), (error) => Object.is(error, reason))
+
+  const explicit = pipe()
+  explicit.fail()
+  await assert.rejects(explicit.compile().start(reason), (error) =>
+    error instanceof PipeFailure && error !== reason && Object.is(error.cause, reason))
+})
 
 test('Выход без действий разрешает промис значением слота', async () => {
   const mapped = pipe()

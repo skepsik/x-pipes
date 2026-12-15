@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { pipe } from 'x-pipes'
+import { pipe, PipeFailure } from 'x-pipes'
 
 test('Отказ перехода в чужой узел не тратит точку продолжения', async () => {
   const graph = pipe()
@@ -48,11 +48,36 @@ test('Повторный коннектор после map или then брос�
     assert.throws(() => used.map((n) => n))
     assert.throws(() => used.then((n) => n))
     assert.throws(() => used.end())
+    assert.throws(() => used.fail())
   }
 
   source.end()
   assert.throws(() => source.end())
   assert.equal(await graph.compile().start(7), 16)
+})
+
+test('fail занимает точку, оставляя незакрытое ребро узла доступным после отказа compile', async () => {
+  const graph = pipe()
+  const node = graph.node((value) => value)
+  assert.equal(graph.fail(), undefined)
+  assert.throws(() => graph.fail())
+  assert.throws(() => graph.map(String))
+  assert.throws(() => graph.then(String))
+  assert.throws(() => graph.to(node))
+  assert.throws(() => graph.end())
+  assert.throws(() => graph.compile(), /Edge has no target/)
+
+  node.fail()
+  const { start } = graph.compile()
+  assert.throws(() => node.fail(), /Graph is already compiled/)
+  await assert.rejects(start('entry'), (error) => error instanceof PipeFailure && error.cause === 'entry')
+})
+
+test('fail после end бросает и сохраняет успешный выход', async () => {
+  const graph = pipe()
+  graph.end()
+  assert.throws(() => graph.fail())
+  assert.equal(await graph.compile().start(7), 7)
 })
 
 test('Незакрытое входное ребро можно продолжить после отказа compile', () => {

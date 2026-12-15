@@ -2,7 +2,7 @@ import { buildStart } from './run.js'
 import { PipeEngineError } from './errors.js'
 import type { CompiledGraph, Edge, Machine, Node, Operation, Pipe, Source } from './types.js'
 
-type DraftEdge = { mappers: Operation[]; target?: DraftNode | 'final' }
+type DraftEdge = { mappers: Operation[]; target?: DraftNode | 'final' | 'fail' }
 type DraftNode = { action: Operation; edge: DraftEdge }
 
 export function pipe<In, Out>(): Pipe<In, Out> {
@@ -27,9 +27,9 @@ export function pipe<In, Out>(): Pipe<In, Out> {
       if (consumed) throw new Error('Source has already been used')
     }
 
-    function end() {
+    function closeTerminal(target: 'final' | 'fail') {
       validateSource()
-      edge.target = 'final'
+      edge.target = target
       consumed = true
     }
 
@@ -57,7 +57,8 @@ export function pipe<In, Out>(): Pipe<In, Out> {
         edge.target = target
         consumed = true
       },
-      end: end as Source<Src, Out>['end'],
+      fail: () => closeTerminal('fail'),
+      end: (() => closeTerminal('final')) as Source<Src, Out>['end'],
     }
   }
 
@@ -79,7 +80,7 @@ export function pipe<In, Out>(): Pipe<In, Out> {
 
     function compileEdge({ mappers, target }: DraftEdge): Edge {
       if (target === undefined) throw new Error('Edge has no target')
-      if (target === 'final') return { mappers, target }
+      if (typeof target === 'string') return { mappers, target }
       const key = keys.get(target)
       if (key === undefined) throw new Error('Target node is missing from the graph')
       return { mappers, target: key }

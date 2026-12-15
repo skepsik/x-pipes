@@ -10,7 +10,7 @@ const { setup, createActor } = xstate
 const engine = { setup, createActor }
 xstate.setup = (...args) => engine.setup(...args)
 xstate.createActor = (...args) => engine.createActor(...args)
-const { pipe, PipeError, PipeEngineError } = await import('x-pipes')
+const { pipe, PipeError, PipeEngineError, PipeFailure } = await import('x-pipes')
 xstate.setup = setup
 xstate.createActor = createActor
 
@@ -63,6 +63,16 @@ test('Публичные классы сохраняют имена, насле�
   assert.equal(base.message, 'user message')
   assert.ok(Object.is(base.cause, cause))
   assert.equal(Object.hasOwn(new PipeError('no cause'), 'cause'), false)
+
+  const failure = new PipeFailure(undefined)
+  assert.ok(failure instanceof PipeFailure)
+  assert.ok(failure instanceof PipeError)
+  assert.ok(failure instanceof Error)
+  assert.equal(failure.name, 'PipeFailure')
+  assert.equal(failure.message, 'Pipeline failed')
+  assert.ok(Object.hasOwn(failure, 'cause'))
+  assert.ok(Object.is(failure.cause, undefined))
+  assert.equal(new PipeFailure('reason').message, 'reason')
 
   for (const [operation, reason] of [['compile', cause], ['start', undefined]]) {
     const error = new PipeEngineError(operation, reason)
@@ -143,6 +153,25 @@ test('Сбой запуска до уведомления сохраняет у�
   await assert.rejects(start(false), isEngineError('start', cause))
 })
 
+test('Сбой запуска до уведомления сохраняет уже зарегистрированный PipeFailure начального ребра', async (t) => {
+  const engineCause = {}
+  const input = {}
+  let starts = 0
+  t.mock.method(engine, 'createActor', (machine, options) => createActor(machine, {
+    ...options,
+    inspect(event) {
+      if (event.type !== '@xstate.event') return
+      starts += 1
+      throw engineCause
+    },
+  }))
+  const graph = pipe()
+  graph.fail()
+  await assert.rejects(graph.compile().start(input), (error) =>
+    error instanceof PipeFailure && Object.is(error.cause, input))
+  assert.equal(starts, 1)
+})
+
 test('Канал ошибки корневого актора без записи отдаёт PipeEngineError', async (t) => {
   const cause = new PipeError('engine cause')
   t.mock.method(engine, 'createActor', (machine, options) => {
@@ -181,18 +210,22 @@ test('Для асинхронного отказа действия важен �
   const channel = observeErrorChannel(t)
   const actionError = null
   const engineError = {}
-  const graph = pipe()
-  graph.then((result) => result).map(() => assert.fail('Вызван маппер')).end()
-  const { start } = graph.compile()
+  let mapped = 0
+  for (const terminal of ['end', 'fail']) {
+    const graph = pipe()
+    graph.then((result) => result).map(() => { mapped += 1 })[terminal]()
+    const { start } = graph.compile()
 
-  for (const actionFirst of [false, true]) {
-    const run = start(Promise.reject(actionError))
-    if (actionFirst) await Promise.resolve()
-    assert.equal(channel.notifications, 0)
-    channel.fail(engineError)
-    await assert.rejects(run, actionFirst ? isReason(actionError) : isEngineError('start', engineError))
-    await setImmediate()
-    assert.equal(channel.notifications, 0)
+    for (const actionFirst of [false, true]) {
+      const run = start(Promise.reject(actionError))
+      if (actionFirst) await Promise.resolve()
+      assert.equal(channel.notifications, 0)
+      channel.fail(engineError)
+      await assert.rejects(run, actionFirst ? isReason(actionError) : isEngineError('start', engineError))
+      await setImmediate()
+      assert.equal(channel.notifications, 0)
+      assert.equal(mapped, 0)
+    }
   }
 })
 

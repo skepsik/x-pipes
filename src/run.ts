@@ -1,19 +1,19 @@
 import { createActor, fromPromise, setup } from 'xstate'
-import { PipeEngineError } from './errors.js'
+import { PipeEngineError, PipeFailure } from './errors.js'
 import type { CompiledGraph, Edge, Operation } from './types.js'
 
 type RunState = { failure?: { reason: unknown } }
 type SlotContext = { slot: unknown; run: RunState }
 
 function stateKey(target: Edge['target']) {
-  return target === 'final' ? target : `step-${target}`
+  return typeof target === 'number' ? `step-${target}` : 'final'
 }
 
 function abortTransition(): never {
   throw new Error('Pipeline transition aborted')
 }
 
-function mapValue({ mappers }: Edge, value: unknown, run: RunState) {
+function transferEdge({ mappers, target }: Edge, value: unknown, run: RunState) {
   for (const map of mappers) {
     if (run.failure) abortTransition()
     try {
@@ -22,6 +22,11 @@ function mapValue({ mappers }: Edge, value: unknown, run: RunState) {
       run.failure ??= { reason }
       abortTransition()
     }
+  }
+  if (run.failure) abortTransition()
+  if (target === 'fail') {
+    run.failure = { reason: new PipeFailure(value) }
+    abortTransition()
   }
   return value
 }
@@ -64,7 +69,7 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
           target: stateKey(edge.target),
           reenter: edge.target === source,
           actions: machineSetup.assign(({ context, event }) => ({
-            slot: mapValue(edge, event.output, context.run),
+            slot: transferEdge(edge, event.output, context.run),
           })),
         },
       },
@@ -75,7 +80,7 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     initial: {
       target: stateKey(graph.entry.target),
       actions: machineSetup.assign(({ context }) => ({
-        slot: mapValue(graph.entry, context.slot, context.run),
+        slot: transferEdge(graph.entry, context.slot, context.run),
       })),
     },
     states: {
