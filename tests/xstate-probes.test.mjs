@@ -1515,3 +1515,191 @@ test('fromPromise с явным await: после JSON и восстановле
   assert.equal(original.getSnapshot().output, 8)
   assert.equal(copy.getSnapshot().output, 4)
 })
+
+test('invoke.onDone с common.kind: ложное условие пропускает первое плечо, второе получает исходный объект в guard и assign, третий guard и остальные мапперы не вызываются', async () => {
+  const report = { runId: 'r1', common: { kind: 'ready', id: 'i1' } }
+  const calls = []
+  const machine = setup({}).createMachine({
+    initial: 'check',
+    context: { slot: undefined },
+    states: {
+      check: {
+        invoke: {
+          src: fromPromise(async () => report),
+          onDone: [false, true, true].map((matches, index) => ({
+            guard: ({ event }) => {
+              calls.push(['guard', index])
+              assert.equal(event.output, report)
+              return event.output.common.kind === 'ready' && matches
+            },
+            target: 'end',
+            actions: assign(({ event }) => {
+              calls.push(['map', index])
+              assert.equal(event.output, report)
+              return { slot: [event.output.runId, event.output.common.id] }
+            }),
+          })),
+        },
+      },
+      end: { type: 'final' },
+    },
+    output: ({ context }) => context.slot,
+  })
+  const actor = createActor(machine)
+  const result = toPromise(actor)
+  actor.start()
+  assert.deepEqual(await result, ['r1', 'i1'])
+  assert.deepEqual(calls, [['guard', 0], ['guard', 1], ['map', 1]])
+})
+
+test('invoke.onDone при отсутствии common.kind переходит к безусловному assign с исходным объектом; без otherwise бросок assign отклоняет toPromise, бросок guard даёт ошибку XState до вызова assign', async () => {
+  for (const mode of ['otherwise', 'missing', 'guard']) {
+    const report = { runId: 'r2' }
+    const reason = new Error('common.kind')
+    let fallbackCalls = 0
+    const machine = setup({}).createMachine({
+      initial: 'check',
+      context: { slot: undefined },
+      states: {
+        check: {
+          invoke: {
+            src: fromPromise(async () => report),
+            onDone: [
+              {
+                guard: ({ event }) => {
+                  if (mode === 'guard') throw reason
+                  return event.output.common?.kind === 'ready'
+                },
+                target: 'end',
+              },
+              {
+                target: 'end',
+                actions: assign(({ event }) => {
+                  fallbackCalls++
+                  assert.equal(event.output, report)
+                  if (mode === 'missing') throw reason
+                  return { slot: event.output.runId }
+                }),
+              },
+            ],
+          },
+        },
+        end: { type: 'final' },
+      },
+      output: ({ context }) => context.slot,
+    })
+    const actor = createActor(machine)
+    const result = toPromise(actor)
+    actor.start()
+    if (mode === 'otherwise') assert.equal(await result, 'r2')
+    if (mode === 'missing') await assert.rejects(result, (error) => error === reason)
+    if (mode === 'guard') {
+      await assert.rejects(result, (error) => error !== reason && /guard.*common.kind/s.test(error.message))
+    }
+    assert.equal(fallbackCalls, mode === 'guard' ? 0 : 1)
+  }
+})
+
+for (const initial of [true, false]) {
+  const position = initial ? 'на начальном переходе из входного слота' : 'на invoke.onDone из результата маппера над event.output'
+  test(`XState: assign бросает значение ${position}, корневой актор завершается с error до вычисления output, toPromise сохраняет причину по Object.is для объекта, undefined, null, false, 0 и самого промиса`, async () => {
+    for (const reason of [{}, undefined, null, false, 0, Promise.resolve(42)]) {
+      let outputs = 0
+      const fail = {
+        target: 'end',
+        actions: assign(({ context, event }) => {
+          throw initial ? context.slot : event.output.reason
+        }),
+      }
+      const machine = setup({}).createMachine({
+        context: ({ input }) => ({ slot: input }),
+        initial: initial ? fail : 'work',
+        states: {
+          work: {
+            invoke: {
+              src: fromPromise(async () => ({ reason })),
+              onDone: fail,
+            },
+          },
+          end: { type: 'final' },
+        },
+        output: () => { outputs++ },
+      })
+      const actor = createActor(machine, { input: reason })
+      const result = toPromise(actor)
+      actor.start()
+      await result.then(() => assert.fail("Ожидался отказ"), error => assert.equal(error, reason))
+      assert.equal(actor.getSnapshot().status, 'error')
+      assert.equal(actor.getSnapshot().error, reason)
+      assert.equal(outputs, 0)
+    }
+  })
+}
+
+for (const [label, mode] of [
+  ['геттер common при чтении common.kind бросает Error, XState оборачивает его в ошибку guard', 'path'],
+  ['guard бросает undefined, чтение message в XState даёт TypeError', 'undefined'],
+  ['guard бросает null, чтение message в XState даёт TypeError', 'null'],
+  ['guard бросает объект с бросающим геттером message, XState передаёт исключение геттера по ссылке', 'message'],
+]) {
+  test(`invoke.onDone: ${label}, toPromise отклоняется с ошибкой корневого актора до следующего guard, assign и входа в цель`, async () => {
+    const calls = []
+    const cause = new Error('common.kind')
+    const report = {
+      get common() {
+        calls.push('common')
+        if (mode === 'path') throw cause
+        return { kind: 'ready' }
+      },
+    }
+    const target = {
+      target: 'end',
+      actions: assign(() => {
+        calls.push('assign')
+        return {}
+      }),
+    }
+    const machine = setup({}).createMachine({
+      initial: 'check',
+      states: {
+        check: {
+          invoke: {
+            src: fromPromise(async () => report),
+            onDone: [
+              {
+                ...target,
+                guard: ({ event }) => {
+                  if (event.output.common.kind !== 'ready') return false
+                  if (mode === 'undefined') throw undefined
+                  if (mode === 'null') throw null
+                  throw { get message() { throw cause } }
+                },
+              },
+              { ...target, guard: () => { calls.push('next guard'); return true } },
+              target,
+            ],
+          },
+        },
+        end: { type: 'final', entry: () => { calls.push('entry') } },
+      },
+    })
+    const actor = createActor(machine)
+    const result = toPromise(actor)
+    actor.start()
+    await assert.rejects(result, error => {
+      assert.equal(actor.getSnapshot().status, 'error')
+      assert.equal(actor.getSnapshot().error, error)
+      if (mode === 'path') {
+        assert.notEqual(error, cause)
+        assert.match(error.message, /guard.*common\.kind/s)
+      } else if (mode === 'message') {
+        assert.equal(error, cause)
+      } else {
+        assert.ok(error instanceof TypeError)
+        assert.match(error.message, /message/)
+      }
+      return true
+    })
+    assert.deepEqual(calls, ['common'])
+  })
+}
