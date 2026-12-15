@@ -1,5 +1,5 @@
 // Проектные декларации branchBy. Прямые стыки проверяются на типах пакета.
-import type { Source, Node, Pipe } from 'x-pipes'
+import type { Source, Node as PackageNode, Pipe } from 'x-pipes'
 
 type Single<T, All = T> = T extends unknown ? [All] extends [T] ? T : never : never
 
@@ -78,8 +78,9 @@ type More<T, Out, P extends string, Used, V> = {
 }
 
 type Branch<T, Out> = {
-  branchBy: <P extends string>(path: P & Single<P> & ([Leaf<T, P>] extends [never] ? never : unknown)) =>
-    Cases<T, Out, P>
+  branchBy: <P extends string>(
+    ...args: [path: P] & ([Single<P>] extends [never] ? never : [Leaf<T, P>] extends [never] ? never : unknown)
+  ) => Cases<T, Out, P>
 }
 
 interface Direct<T, Out> extends Source<T, Out> {
@@ -87,9 +88,11 @@ interface Direct<T, Out> extends Source<T, Out> {
   map: <R>(fn: (value: T) => R) => Direct<R, Out>
   then: <R>(fn: (value: T) => R) => Direct<Awaited<R>, Out> & Branch<Awaited<R>, Out>
 }
+interface Node<In, Src, Out> extends Direct<Src, Out>, Branch<Src, Out> {
+  readonly in: PackageNode<In, Src, Out>['in']
+}
 interface Graph<In, Out> extends Direct<In, Out> {
-  node: <P, R>(fn: (value: P) => R) =>
-    Direct<Awaited<R>, Out> & Pick<Node<P, Awaited<R>, Out>, 'in'> & Branch<Awaited<R>, Out>
+  node: <P, R>(fn: (value: P) => R) => Node<P, Awaited<R>, Out>
   compile: Pipe<In, Out>['compile']
 }
 declare function pipe<In, Out>(): Graph<In, Out>
@@ -97,6 +100,16 @@ declare function checkIssue(issue: string): Promise<Result>
 type Result =
   | { kind: 'ready'; id: string; round: number }
   | { kind: 'escalate'; message: string }
+
+function configure(node: Node<string, Result, string>) {
+  // @ts-expect-error — в результате действия нет такого поля
+  node.branchBy('missing')
+  node.branchBy('kind')
+    .case('ready').map(result => result.id).end()
+    .case('escalate').map(result => result.message).end()
+    .exhaustive()
+}
+configure(pipe<string, string>().node(checkIssue))
 
 const g = pipe<string, string>()
 const check = g.node((issue: string): Promise<Result> => checkIssue(issue))
@@ -147,6 +160,13 @@ source.branchBy('common.kind')
   .end()
 
 // Независимые проверки типов. Каждая цепочка описывает отдельную сборку.
+const savedBuilder = source.branchBy('common.kind')
+const afterReadyArm = savedBuilder.case('ready').fail()
+// @ts-expect-error — возвращённый сборщик уже учитывает ready
+afterReadyArm.case('ready')
+// Тип сохранённой ссылки прежний. Занятость точки проверяется при сборке.
+savedBuilder.case('ready').fail()
+
 // @ts-expect-error — ветвление на входе
 graph.branchBy('kind')
 // @ts-expect-error — после map нет branchBy
@@ -290,6 +310,12 @@ declare const optionalKind: Branch<{ kind?: CommonKind; [key: string]: unknown }
 // @ts-expect-error — явно объявленное поле необязательно
 optionalKind.branchBy('kind')
 
+declare const numberKeyPath: Branch<{ common: { 0: 'a' } }, 'a'>
+// @ts-expect-error — числовой ключ не является строковым сегментом пути
+numberKeyPath.branchBy('common.0')
+declare const stringKeyPath: Branch<{ common: { '0': 'a' } }, 'a'>
+stringKeyPath.branchBy('common.0').case('a').map(x => x.common['0']).end().exhaustive()
+
 type NamedIndexed = { kind: CommonKind; [key: string]: unknown }
 declare const withIndex: Branch<NamedIndexed, 'ready'>
 withIndex.branchBy('kind').case('ready').map(x => x.kind).end().otherwise().fail()
@@ -339,6 +365,17 @@ classReport.branchBy('common.kind').case('ready').map(x => {
 
 // Для обычного дискриминатора бренд аргумента уточняет только сам аргумент.
 type ReadyKey = 'ready' & { readonly brand: unique symbol }
+declare const brandedField: Branch<{ kind: ReadyKey; ticket: number }, string>
+// @ts-expect-error — брендированное поле не является строковым литералом
+brandedField.branchBy('kind')
+type MixedField =
+  | { kind: ReadyKey; ticket: number }
+  | { kind: 'ready'; id: string }
+  | { kind: 'escalate'; reason: string }
+declare const mixedField: Branch<MixedField, string>
+// @ts-expect-error — бренд в одном из вариантов исключает путь уже в branchBy
+mixedField.branchBy('kind')
+
 declare const brandedReady: ReadyKey
 const readyKey = 'ready'
 const byBrand = source.branchBy('common.kind').case(brandedReady).map(x => {
@@ -368,6 +405,13 @@ byEitherBrand.case('ready')
 byEitherBrand.case('escalate').fail().exhaustive()
 
 declare const impossible: never
+// @ts-expect-error — явный путь ведёт к string вместо литерального дискриминатора
+source.branchBy<'runId'>(impossible)
+// @ts-expect-error — выведенный never не определяет путь
+source.branchBy(impossible)
+// @ts-expect-error — объединение путей не задаёт один путь
+either.branchBy<'kind' | 'other'>(impossible)
+source.branchBy<'common.kind'>(impossible)
 // @ts-expect-error — явный never не определяет ни одного литерала
 source.branchBy('common.kind').case<never>(impossible)
 // @ts-expect-error — выведенный never тоже не определяет литерал

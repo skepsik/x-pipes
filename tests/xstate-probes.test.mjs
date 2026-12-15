@@ -1703,3 +1703,470 @@ for (const [label, mode] of [
     assert.deepEqual(calls, ['common'])
   })
 }
+
+// Проектные классы независимы от реализации пакета.
+class PipeError extends Error {
+  constructor(message, options) {
+    super(message, options)
+    this.name = new.target.name
+  }
+}
+
+class PipeFailure extends PipeError {
+  constructor(cause) {
+    super(typeof cause === 'string' ? cause : 'Pipeline failed', { cause })
+  }
+}
+
+class PipeRoutingError extends PipeError {
+  constructor(path) {
+    super(`No matching branch for ${path}`)
+  }
+}
+
+class PipeEngineError extends PipeError {
+  constructor(operation, cause) {
+    super(`Pipeline engine failed during ${operation}`, { cause })
+  }
+}
+
+function matchesPath(value, path, literal) {
+  for (const key of path.split('.')) {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false
+    value = value[key]
+  }
+  return value === literal
+}
+
+// Сохраняем исходный промис адаптера, в том числе при повторном чтении then.
+function observedAction(action, record) {
+  const result = (async () => {
+    try {
+      return await action()
+    } catch (reason) {
+      record(reason)
+      throw reason
+    }
+  })()
+  result.catch(record)
+  return result
+}
+
+// Проба адаптера. Запись об ошибке принадлежит одному запуску, вне снимка машины.
+function startObserved(actor, complete, onError) {
+  let starting = true
+  let completed = false
+  actor.subscribe({
+    complete() {
+      if (starting) completed = true
+      else complete()
+    },
+    error: onError,
+  })
+  actor.start()
+  starting = false
+  if (completed) complete()
+}
+
+function failureBoundaryProbe(guardOverride) {
+  const machine = setup({}).createMachine({
+    context: ({ input }) => input,
+    initial: {
+      target: 'work',
+      actions: assign(({ context }) => {
+        if (context.stage === 'initial') context.abort(context.reason)
+        if (context.stage === 'initialFail') {
+          const error = new PipeFailure(context.reason)
+          context.trace.push(error)
+          context.abort(error)
+        }
+        return {}
+      }),
+    },
+    states: {
+      work: {
+        invoke: {
+          input: ({ context }) => context,
+          src: fromPromise(({ input }) => observedAction(() => {
+            if (input.stage === 'action') throw input.reason
+            if (input.stage === 'reject') return Promise.reject(input.reason)
+            return input.report
+          }, input.record)),
+          onDone: [
+            {
+              guard: guardOverride ?? (({ context, event }) => {
+                try {
+                  if (context.stage === 'predicate') throw context.reason
+                  return matchesPath(event.output, 'common.kind', 'ready')
+                } catch (reason) {
+                  context.abort(reason)
+                }
+              }),
+              actions: assign(({ context }) => {
+                context.trace.push('assign')
+                if (context.stage === 'map') {
+                  try {
+                    context.mapper()
+                  } catch (reason) {
+                    context.abort(reason)
+                  }
+                }
+                if (context.stage === 'fail') {
+                  context.abort(new PipeFailure(context.reason))
+                }
+                if (context.stage === 'internal') throw context.reason
+                return {}
+              }),
+              target: 'end',
+            },
+            { guard: ({ context }) => { context.trace.push('guard2'); return false }, target: 'end' },
+            {
+              target: 'end',
+              actions: assign(({ context }) => {
+                const error = new PipeRoutingError('common.kind')
+                context.trace.push(error)
+                context.abort(error)
+              }),
+            },
+          ],
+        },
+      },
+      end: { type: 'final', entry: ({ context }) => { context.trace.push('end') } },
+    },
+  })
+  return (stage, reason, suppliedReport, startupError) => {
+    const trace = []
+    const report = suppliedReport ?? { get common() {
+      if (stage === 'path') throw reason
+      return { kind: 'ready' }
+    } }
+    let failure
+    function record(value) {
+      failure ??= { value }
+    }
+    function abort(value) {
+      record(value)
+      throw new Error('Abort transition')
+    }
+    const mapper = () => { throw reason }
+    let actor
+    const result = new Promise((resolve, reject) => {
+      const onError = error => {
+        failure ??= { value: new PipeEngineError('start', error) }
+        reject(failure.value)
+      }
+      try {
+        actor = createActor(machine, {
+          input: { stage, reason, report, trace, abort, record, mapper },
+          // Инъекция синхронного сбоя внутри настоящих вызовов XState.
+          inspect(event) {
+            if (stage === 'create' && event.type === '@xstate.actor') throw reason
+            if (stage === 'start' && event.type === '@xstate.event') throw reason
+            if (startupError && event.type === '@xstate.event') {
+              trace.push(startupError)
+              throw startupError
+            }
+          },
+        })
+        startObserved(actor, () => resolve(trace), onError)
+      } catch (error) {
+        onError(error)
+      }
+    })
+    return { actor, result, trace }
+  }
+}
+
+test('invoke.onDone: перехват внутри guard до обработки XState сохраняет причину геттера и предиката по Object.is в параллельных запусках, включая undefined, null, промис и бросающий message; второй guard, assign и цель пропущены', async () => {
+  const run = failureBoundaryProbe()
+  let reads = 0
+  const reasons = [undefined, null, false, 0, NaN, Promise.resolve(7), new Error('user'),
+    { get message() { reads++; throw new Error('unexpected read') } }]
+  const pending = ['path', 'predicate'].flatMap(stage => reasons.map(async reason => {
+    const { actor, result, trace } = run(stage, reason)
+    await result.then(() => assert.fail('Ожидался отказ'), error => assert.equal(error, reason))
+    assert.equal(actor.getSnapshot().status, 'error')
+    assert.deepEqual(trace, [])
+  }))
+  await Promise.all(pending)
+  assert.equal(reads, 0)
+  assert.deepEqual(await run('ok').result, ['assign', 'end'])
+})
+
+test('initial, вызов и ожидание действия, assign после onDone: запись причины в замыкании запуска сохраняет исходный отказ при статусе error корневого актора для undefined, null, Error и промиса', async () => {
+  const run = failureBoundaryProbe()
+  for (const stage of ['initial', 'action', 'reject', 'map']) {
+    for (const reason of [undefined, null, new Error('user'), Promise.resolve(7)]) {
+      const { actor, result, trace } = run(stage, reason)
+      await result.then(() => assert.fail('Ожидался отказ'), error => assert.equal(error, reason))
+      assert.equal(actor.getSnapshot().status, 'error')
+      assert.deepEqual(trace, stage === 'map' ? ['assign'] : [])
+    }
+  }
+})
+
+test('assign перед финалом: PipeFailure наследует PipeError, строка задаёт message, остальные значения дают Pipeline failed, cause сохраняется без чтения then и message, а непомеченный сбой перехода оборачивается один раз с причиной из канала актора', async () => {
+  const run = failureBoundaryProbe()
+  let reads = 0
+  const opaque = {
+    get then() { reads++; throw new Error('unexpected then') },
+    get message() { reads++; throw new Error('unexpected message') },
+  }
+  for (const reason of [opaque, Promise.resolve(7), undefined, null, '', 'failure']) {
+    const { result, trace } = run('fail', reason)
+    await assert.rejects(result, error => {
+      assert.ok(error instanceof PipeFailure && error instanceof PipeError && error instanceof Error)
+      assert.equal(error.name, 'PipeFailure')
+      assert.equal(error.message, typeof reason === 'string' ? reason : 'Pipeline failed')
+      assert.ok(Object.hasOwn(error, 'cause'))
+      assert.equal(error.cause, reason)
+      return true
+    })
+    assert.deepEqual(trace, ['assign'])
+  }
+  assert.equal(reads, 0)
+  const internal = new Error('transition failed')
+  const { result, actor } = run('internal', internal)
+  await assert.rejects(result, error => error instanceof PipeEngineError && error.cause === internal)
+  assert.equal(actor.getSnapshot().error, internal)
+  await assert.rejects(run('action', internal).result, error => error === internal)
+})
+
+test('XState: отсутствующая цель вызывает синхронное исключение createMachine, неизвестный guard отклоняет запущенный актор, адаптер сохраняет обе причины в Error.cause', async () => {
+  let original
+  assert.throws(() => {
+    try {
+      setup({}).createMachine({
+        initial: 'work',
+        states: { work: { on: { NEXT: 'missing' } } },
+      })
+    } catch (reason) {
+      original = reason
+      throw new PipeEngineError('compile', reason)
+    }
+  }, error => error instanceof PipeEngineError && error.message === 'Pipeline engine failed during compile'
+    && error.cause === original && /missing/.test(original.message))
+  const { actor, result, trace } = failureBoundaryProbe('missingGuard')('ok')
+  await assert.rejects(result, error => {
+    assert.ok(error instanceof PipeEngineError)
+    assert.equal(error.message, 'Pipeline engine failed during start')
+    assert.equal(error.cause, actor.getSnapshot().error)
+    assert.match(error.cause.message, /missingGuard/)
+    return true
+  })
+  assert.deepEqual(trace, [])
+})
+
+test('Синхронный бросок из inspect при createActor и actor.start отклоняет промис запуска с PipeEngineError для start и исходным cause, включая undefined', async () => {
+  const run = failureBoundaryProbe()
+  for (const stage of ['create', 'start']) {
+    for (const cause of [undefined, new Error(stage)]) {
+      const { result, actor } = run(stage, cause)
+      assert.equal(actor === undefined, stage === 'create')
+      await assert.rejects(result, error => {
+        assert.ok(error instanceof PipeEngineError && error instanceof PipeError && error instanceof Error)
+        assert.equal(error.name, 'PipeEngineError')
+        assert.equal(error.message, 'Pipeline engine failed during start')
+        assert.ok(Object.hasOwn(error, 'cause'))
+        assert.equal(error.cause, cause)
+        return true
+      })
+    }
+  }
+})
+
+test('Последний безусловный assign после несовпадения common.kind передаёт тот же PipeRoutingError с путём через общую границу, без PipeEngineError и входа в финал', async () => {
+  const run = failureBoundaryProbe()
+  for (const report of [{ common: {} }, { common: { kind: 'unknown' } }, { common: null }]) {
+    const { trace, result } = run('route', undefined, report)
+    await assert.rejects(result, error => {
+      assert.equal(error, trace[1])
+      assert.ok(error instanceof PipeRoutingError && error instanceof PipeError && error instanceof Error)
+      assert.equal(error.name, 'PipeRoutingError')
+      assert.equal(error.message, 'No matching branch for common.kind')
+      assert.deepEqual(trace, ['guard2', error])
+      return true
+    })
+  }
+})
+
+test('Экземпляры проектных классов PipeError из действия, маппера, геттера и предиката сохраняются по ссылке, явный fail помещает тот же экземпляр в cause новой PipeFailure', async () => {
+  const run = failureBoundaryProbe()
+  for (const cause of [new PipeError('user'), new PipeFailure('x'), new PipeRoutingError('x'), new PipeEngineError('start', null)]) {
+    for (const stage of ['action', 'map', 'path', 'predicate']) {
+      await assert.rejects(run(stage, cause).result, error => error === cause)
+    }
+    await assert.rejects(run('fail', cause).result, error => error instanceof PipeFailure && error !== cause && error.cause === cause)
+  }
+})
+
+test('Гвард читает унаследованный геттер и Proxy.get один раз без has и getOwnPropertyDescriptor, примитив на common.0 даёт несовпадение, исключение get сохраняется по ссылке', async () => {
+  const run = failureBoundaryProbe()
+  const reason = new Error('trap')
+  const calls = []
+  const common = new Proxy(Object.create({ get kind() { calls.push('getter'); return 'ready' } }), {
+    get(target, key, receiver) { calls.push(key); return Reflect.get(target, key, receiver) },
+    has() { throw reason },
+    getOwnPropertyDescriptor() { throw reason },
+  })
+  assert.deepEqual(await run('ok', undefined, { common }).result, ['assign', 'end'])
+  assert.deepEqual(calls, ['kind', 'getter'])
+  assert.equal(matchesPath({ common: 'abc' }, 'common.0', 'a'), false)
+  assert.equal(matchesPath({ common: { 0: 'a' } }, 'common.0', 'a'), true)
+  const broken = new Proxy({}, { get() { throw reason } })
+  await assert.rejects(run('ok', undefined, { common: broken }).result, error => error === reason)
+})
+
+test('Двойной отказ: после исключения initial.assign снимок уже содержит PipeFailure, при синхронном броске inspect на actor.start подписчик error ещё не получил причину', () => {
+  const failure = new PipeFailure('initial')
+  const startup = new Error('injected start failure')
+  const machine = setup({}).createMachine({
+    initial: { target: 'end', actions: assign(() => { throw failure }) },
+    states: { end: { type: 'final' } },
+  })
+  const actor = createActor(machine, {
+    inspect(event) {
+      if (event.type === '@xstate.event') throw startup
+    },
+  })
+  assert.equal(actor.getSnapshot().status, 'error')
+  assert.equal(actor.getSnapshot().error, failure)
+  const delivered = []
+  actor.subscribe({ error: error => delivered.push(error) })
+  assert.throws(() => actor.start(), error => error === startup)
+  assert.deepEqual(delivered, [])
+})
+
+test('Адаптер при двойном отказе: синхронный сбой actor.start до уведомления подписчика сохраняет первый PipeFailure или undefined из initial.assign, а без первого отказа даёт PipeEngineError', async () => {
+  const run = failureBoundaryProbe()
+  const startup = new Error('injected start failure')
+  const input = { id: 1 }
+  const first = run('initialFail', input, undefined, startup)
+  await assert.rejects(first.result, error => {
+    assert.ok(error instanceof PipeFailure)
+    assert.equal(error, first.trace[0])
+    assert.equal(error.cause, input)
+    return true
+  })
+  assert.equal(first.trace[1], startup)
+  const second = run('initial', undefined, undefined, startup)
+  await second.result.then(() => assert.fail('Ожидался отказ'), error => assert.equal(error, undefined))
+  assert.deepEqual(second.trace, [startup])
+  const third = run('ok', input, undefined, startup)
+  await assert.rejects(third.result, error => error instanceof PipeEngineError && error.cause === startup)
+})
+
+test('Действие бросает A до сбоя B в inspect: до invoke.onError актор уже сообщает B, перехват в адаптере действия сохраняет A, без него доступен только B', async () => {
+  for (const capture of [false, true]) {
+    const first = new Error('action')
+    const second = new Error('inspect')
+    const trace = []
+    let failure
+    let injected = false
+    const action = () => { trace.push('action'); throw first }
+    const machine = setup({}).createMachine({
+      initial: 'work',
+      states: {
+        work: {
+          invoke: {
+            src: fromPromise(async () => {
+              try {
+                return await action()
+              } catch (reason) {
+                if (capture) failure ??= { value: reason }
+                throw reason
+              }
+            }),
+            onError: { target: 'end', actions: () => { trace.push('onError') } },
+          },
+        },
+        end: { type: 'final' },
+      },
+    })
+    const actor = createActor(machine, { inspect(event) {
+      if (trace.length && !injected && event.type === '@xstate.snapshot') {
+        injected = true
+        trace.push('inspect')
+        throw second
+      }
+    } })
+    const result = new Promise((resolve, reject) => {
+      actor.subscribe({ complete: resolve, error: error => {
+        trace.push('root error')
+        failure ??= { value: new PipeEngineError('start', error) }
+        reject(failure.value)
+      } })
+      actor.start()
+    })
+    await assert.rejects(result, error => capture ? error === first : error instanceof PipeEngineError && error.cause === second)
+    await flush()
+    assert.equal(actor.getSnapshot().error, second)
+    assert.deepEqual(trace, ['action', 'inspect', 'root error'])
+  }
+})
+
+test('Адаптер действия: синхронный бросок зарегистрирован до возврата промиса, у асинхронного отказа приоритет определяется порядком перехвата в await и регистрации сбоя движка', async () => {
+  const actionError = new Error('action')
+  const engineError = new PipeEngineError('start', new Error('engine'))
+  for (const mode of ['sync', 'engine-first', 'await-first']) {
+    let first
+    const record = value => { first ??= { value } }
+    const result = observedAction(() => {
+      if (mode === 'sync') throw actionError
+      return Promise.reject(actionError)
+    }, record)
+    if (mode === 'sync') assert.equal(first.value, actionError)
+    else assert.equal(first, undefined)
+    if (mode === 'await-first') await Promise.resolve()
+    record(engineError)
+    await assert.rejects(result, error => error === actionError)
+    assert.equal(first.value, mode === 'engine-first' ? engineError : actionError)
+  }
+})
+
+test('Отклонение промиса адаптера при втором чтении then сохраняет исходную причину до обработки ошибки XState и не запускает исходящее ребро', async () => {
+  const reason = new Error('second read')
+  let reads = 0
+  const report = { get then() {
+    if (++reads === 2) throw reason
+    return undefined
+  } }
+  const { result, trace } = failureBoundaryProbe()('ok', undefined, report)
+  await assert.rejects(result, error => error === reason)
+  assert.equal(reads, 2)
+  assert.deepEqual(trace, [])
+})
+
+test('Граф без действий: inspect может бросить после complete до возврата actor.start, ожидание возврата сохраняет PipeEngineError без чтения then выхода и разрешает успешный выход один раз', async () => {
+  for (const throws of [true, false]) {
+    const trace = []
+    const cause = new Error('after complete')
+    const output = { get then() { trace.push('then'); return undefined } }
+    const actor = createActor(setup({}).createMachine({
+      initial: 'end',
+      states: { end: { type: 'final' } },
+      output: () => output,
+    }), { inspect(event) {
+      if (event.type === '@xstate.snapshot') {
+        trace.push('snapshot')
+        if (throws) throw cause
+      }
+    } })
+    actor.subscribe({ complete: () => trace.push('complete') })
+    const result = new Promise((resolve, reject) => {
+      const fail = error => reject(new PipeEngineError('start', error))
+      try {
+        startObserved(actor, () => resolve(actor.getSnapshot().output), fail)
+      } catch (error) {
+        fail(error)
+      }
+    })
+    if (throws) {
+      await assert.rejects(result, error => error instanceof PipeEngineError && error.cause === cause)
+      assert.deepEqual(trace, ['complete', 'snapshot'])
+    } else {
+      assert.equal(await result, output)
+      assert.deepEqual(trace, ['complete', 'snapshot', 'then'])
+    }
+  }
+})
