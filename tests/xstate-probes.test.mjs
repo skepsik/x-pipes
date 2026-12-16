@@ -2170,3 +2170,103 @@ test('Граф без действий: inspect может бросить пос
     }
   }
 })
+
+test('Промис из проверки схемы: Promise.prototype.then перехватывает отклонение при собственном геттере then', async () => {
+  const reason = new Error('check failed')
+  let reads = 0
+  const rejected = Object.defineProperty(Promise.reject(reason), 'then', {
+    get() { reads++; throw new Error('then') },
+  })
+
+  let observed
+  Promise.prototype.then.call(rejected, undefined, error => { observed = error })
+  await flush()
+  assert.equal(observed, reason)
+  assert.equal(reads, 0)
+})
+
+test('Проверка out на invoke.onDone выполняется один раз до повтора, invalidOut и обычных гвардов', async () => {
+  const verdicts = new WeakMap()
+  const checks = []
+  const branches = []
+
+  function validate(event) {
+    if (!verdicts.has(event)) {
+      const result = event.output
+      checks.push(result)
+      verdicts.set(event, result.valid
+        ? { success: true }
+        : { success: false, diagnostics: result.reason })
+    }
+    return verdicts.get(event)
+  }
+
+  const machine = setup({
+    actors: {
+      step: fromPromise(async ({ input }) => input.slot.results[input.attempt]),
+    },
+  }).createMachine({
+    context: ({ input }) => ({ slot: input, attempt: 0 }),
+    initial: 'step',
+    states: {
+      step: {
+        invoke: {
+          src: 'step',
+          input: ({ context }) => context,
+          onDone: [
+            {
+              guard: ({ context, event }) => context.attempt < 1 && !validate(event).success,
+              target: 'step',
+              reenter: true,
+              actions: assign({ attempt: ({ context }) => context.attempt + 1 }),
+            },
+            {
+              guard: ({ event }) => !validate(event).success,
+              target: 'final',
+              actions: assign({
+                slot: ({ context, event }) => ({
+                  input: context.slot,
+                  diagnostics: validate(event).diagnostics,
+                }),
+              }),
+            },
+            {
+              guard: ({ event }) => {
+                branches.push(event.output)
+                return event.output.kind === 'ready'
+              },
+              target: 'final',
+              actions: assign({ slot: ({ event }) => event.output }),
+            },
+            { target: 'unexpected' },
+          ],
+        },
+      },
+      final: { type: 'final' },
+      unexpected: { type: 'final', entry: () => assert.fail('Unexpected fallback') },
+    },
+    output: ({ context }) => context.slot,
+  })
+
+  const first = { valid: false, reason: 'first' }
+  const last = { valid: false, reason: ['last'] }
+  const ready = { valid: true, kind: 'ready' }
+  const inputs = [
+    { results: [first, ready] },
+    { results: [first, last] },
+    { results: [ready] },
+  ]
+  const actors = inputs.map(input => createActor(machine, { input }))
+  const results = actors.map(actor => toPromise(actor))
+  for (const actor of actors) actor.start()
+  const [retried, invalid, immediate] = await Promise.all(results)
+  assert.equal(retried, ready)
+  assert.equal(immediate, ready)
+  assert.equal(invalid.input, inputs[1])
+  assert.equal(invalid.diagnostics, last.reason)
+  assert.deepEqual(branches, [ready, ready])
+  assert.equal(checks.length, 5)
+  assert.equal(checks.filter(value => value === first).length, 2)
+  assert.equal(checks.filter(value => value === ready).length, 2)
+  assert.equal(checks.filter(value => value === last).length, 1)
+})
