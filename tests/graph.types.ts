@@ -39,7 +39,8 @@ type PipeArguments = Expect<Equal<Parameters<typeof pipe>, []>>
 {
   const graph = pipe<unknown, unknown>()
   const source = graph.then((value) => value)
-  type WideAction = Expect<Equal<Omit<typeof source, 'branchBy'>, Source<unknown, unknown>>>
+  type WideActionConnectors = Expect<Equal<keyof typeof source, keyof Source<unknown, unknown> | 'branchBy'>>
+  const wideSource: Source<unknown, unknown> = source
   source.end()
   graph.node((): object => ({})).end()
 }

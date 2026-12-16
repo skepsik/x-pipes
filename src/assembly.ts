@@ -1,12 +1,13 @@
 import { buildStart } from './run.js'
 import { PipeEngineError } from './errors.js'
-import type { Branching, CompiledGraph, Edge, Machine, Node, Operation, Pipe, Source } from './types.js'
+import type { ActionSource, Branching, CompiledGraph, Edge, Machine, Node, Operation, Pipe, Source } from './types.js'
 
 type DraftEdge = { mappers: Operation[]; target?: DraftNode | 'final' | 'fail' }
 type DraftArm = { literal: string; predicates: Operation[]; edge: DraftEdge }
 type DraftBranch = {
   path: string
   segments: string[]
+  mappers: Operation[]
   arms: DraftArm[]
   fallback?: DraftEdge | 'exhaustive'
 }
@@ -21,7 +22,7 @@ type EdgePoint = {
 }
 type BuiltAction<Src, Out> = {
   target: DraftNode
-  source: Source<Src, Out> & Pick<Node<never, Src, Out>, 'branchBy'>
+  source: ActionSource<Src, Out>
 }
 
 // В черновике хранятся только операции; сужение и покрытие проверяет фасад.
@@ -184,13 +185,8 @@ export function pipe<In, Out>(): Pipe<In, Out> {
     return buildCases(buildPoint())
   }
 
-  function buildSource<Src>(edge: DraftEdge, point = buildPoint()): Source<Src, Out> {
-    const connectors = buildEdgePoint(edge, point)
+  function buildSourceConnectors<Src>(connectors: EdgePoint, point: Point): Omit<Source<Src, Out>, 'map'> {
     return {
-      map: <R>(fn: (value: Src) => R) => {
-        connectors.map(fn)
-        return buildSource<R>(edge)
-      },
       then: <R>(action: (value: Src) => R) => {
         point.validate()
         const { target, source } = buildActionSource<Awaited<R>>(action)
@@ -203,27 +199,47 @@ export function pipe<In, Out>(): Pipe<In, Out> {
     }
   }
 
-  function buildActionSource<Src>(action: Operation): BuiltAction<Src, Out> {
-    const edge: DraftEdge = { mappers: [] }
-    const target: DraftNode = { action, continuation: edge }
+  function buildSource<Src>(edge: DraftEdge): Source<Src, Out> {
     const point = buildPoint()
+    const connectors = buildEdgePoint(edge, point)
+    return {
+      ...buildSourceConnectors<Src>(connectors, point),
+      map: <R>(fn: (value: Src) => R) => {
+        connectors.map(fn)
+        return buildSource<R>(edge)
+      },
+    }
+  }
+
+  function buildActionContinuation<Src>(target: DraftNode, edge: DraftEdge): ActionSource<Src, Out> {
+    const point = buildPoint()
+    const connectors = buildEdgePoint(edge, point)
     const branchBy = (path: string) => {
       point.validate()
       if (typeof path !== 'string') throw new Error('Branch path must be a string')
       const segments = path.split('.')
       if (segments.includes('')) throw new Error('Branch path has an empty segment')
-      const branch: DraftBranch = { path, segments, arms: [] }
+      const branch: DraftBranch = { path, segments, mappers: edge.mappers, arms: [] }
       const cases = buildBranch(branch)
       target.continuation = branch
       point.consume()
       return cases
     }
-    const source = {
-      ...buildSource<Src>(edge, point),
-      branchBy: branchBy as unknown as Node<never, Src, Out>['branchBy'],
+    return {
+      ...buildSourceConnectors<Src>(connectors, point),
+      map: <R>(fn: (value: Src) => R) => {
+        connectors.map(fn)
+        return buildActionContinuation<R>(target, edge)
+      },
+      branchBy: branchBy as unknown as ActionSource<Src, Out>['branchBy'],
     }
+  }
+
+  function buildActionSource<Src>(action: Operation): BuiltAction<Src, Out> {
+    const edge: DraftEdge = { mappers: [] }
+    const target: DraftNode = { action, continuation: edge }
     nodes.push(target)
-    return { target, source }
+    return { target, source: buildActionContinuation<Src>(target, edge) }
   }
 
   function node<P, R>(action: (value: P) => R): Node<P, Awaited<R>, Out> {
@@ -249,14 +265,14 @@ export function pipe<In, Out>(): Pipe<In, Out> {
       return { mappers, target: key }
     }
 
-    function compileBranch({ path, segments, arms, fallback }: DraftBranch): Branching {
+    function compileBranch({ path, segments, mappers, arms, fallback }: DraftBranch): Branching {
       if (arms.length === 0) throw new Error('Branch has no cases')
       const compiledArms = arms.map(({ literal, predicates, edge }) => ({
         literal, predicates, edge: compileEdge(edge),
       }))
       if (fallback === undefined) throw new Error('Branch is not complete')
       return {
-        path, segments, arms: compiledArms,
+        path, segments, mappers, arms: compiledArms,
         fallback: fallback === 'exhaustive' ? fallback : compileEdge(fallback),
       }
     }

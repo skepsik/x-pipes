@@ -14,7 +14,9 @@ export interface Source<Src, Out> {
   end: End<Src, Out, void>
 }
 
-interface ActionSource<Src, Out> extends Source<Src, Out>, Branch<Src, Out> {}
+export interface ActionSource<Src, Out> extends Source<Src, Out>, Branch<Src, Out> {
+  map: <R>(fn: (value: Src) => R) => ActionSource<R, Out>
+}
 
 export interface Node<In, Src, Out> extends ActionSource<Src, Out> {
   readonly in: (value: In) => void
@@ -120,6 +122,7 @@ export interface Edge {
 export interface Branching {
   readonly path: string
   readonly segments: readonly string[]
+  readonly mappers: readonly Operation[]
   readonly arms: readonly {
     readonly literal: string
     readonly predicates: readonly Operation[]

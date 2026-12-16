@@ -80,8 +80,6 @@ savedBuilder.case('ready').fail()
 
 // @ts-expect-error — ветвление на входе
 graph.branchBy('kind')
-// @ts-expect-error — после map нет branchBy
-source.map(x => x).branchBy('common.kind')
 // @ts-expect-error — путь отсутствует
 source.branchBy('common.missing')
 // @ts-expect-error — пустой сегмент
@@ -129,6 +127,49 @@ retry.then(inspect).branchBy('common.kind').case('ready').map(x => x.runId).end(
 
 type Equal<A, B> = [A, B] extends [B, A] ? true : false
 type Expect<T extends true> = T
+
+type MappedResult =
+  | { route: { label: 'accept'; id: string } }
+  | { route: { label: 'reject'; message: string } }
+declare function classify(result: Result): MappedResult
+
+const mappedNode = check.map(result => ({ result })).map(value => classify(value.result))
+// @ts-expect-error — путь исходного действия отсутствует у результата последнего маппера
+mappedNode.branchBy('kind')
+// @ts-expect-error — промежуточный результат больше недоступен
+mappedNode.branchBy('result.kind')
+// @ts-expect-error — литерал проверяется по результату последнего маппера
+mappedNode.branchBy('route.label').case('ready')
+const mappedCases = mappedNode.branchBy('route.label')
+  .case('accept')
+  .when(x => {
+    type Label = Expect<Equal<typeof x.route.label, 'accept'>>
+    return x.route.id.length > 0
+  })
+  .andWhen(x => {
+    // @ts-expect-error — в accept нет message
+    x.route.message
+    return x.route.id !== 'skip'
+  })
+  .map(x => x.route.id).end()
+type MissingMapped = Expect<Equal<typeof mappedCases.exhaustive.missing, 'reject'>>
+// @ts-expect-error — reject ещё не указан
+mappedCases.exhaustive()
+mappedCases.case('reject').map(x => x.route.message).end().exhaustive()
+mappedCases.otherwise().map(x => {
+  type FullMapped = Expect<Equal<typeof x, MappedResult>>
+  return x.route.label
+}).end()
+
+pipe<string, string>().then(checkIssue).map(classify).branchBy('route.label')
+  .case('accept').map(x => x.route.id).end()
+  .case('reject').map(x => x.route.message).end().exhaustive()
+// @ts-expect-error — промис, возвращённый маппером, не раскрывается
+check.map(async x => classify(x)).branchBy('route.label')
+// @ts-expect-error — маппер на входе графа не открывает ветвление
+graph.map(() => ({ label: 'accept' as const })).branchBy('label')
+// @ts-expect-error — маппер в плече не открывает ветвление
+mappedNode.branchBy('route.label').case('accept').map(x => x.route).branchBy('label')
 
 const complete = source.branchBy('common.kind')
   .case('ready').map(x => ({ runId: x.runId, id: x.common.id })).to(save)

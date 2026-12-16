@@ -307,3 +307,169 @@ test('Самопереход и возврат через узел заново 
   assert.deepEqual(traces.get('a'), [3, 2, 1, 'via', 0])
   assert.deepEqual(traces.get('b'), [0])
 })
+
+test('Мапперы выхода занимают точки по очереди, а неверный путь оставляет цепочку открытой', async () => {
+  const graph = pipe()
+  const node = graph.node(value => value)
+  const first = node.map(value => ({ value }))
+  const last = first.map(({ value }) => ({ route: { kind: 'ready' }, value }))
+  assert.throws(() => node.branchBy('kind'), /already been used/)
+  assert.throws(() => first.branchBy('route.kind'), /already been used/)
+  assert.throws(() => first.map(String), /already been used/)
+  for (const path of [1, '', 'route..kind']) {
+    assert.throws(() => last.branchBy(path), /Branch path/)
+  }
+  last.branchBy('route.kind').case('ready').map(x => x.value).end().exhaustive()
+  for (const use of [
+    () => last.branchBy('route.kind'), () => last.map(String), () => last.then(String),
+    () => last.to(node), () => last.end(), () => last.fail(),
+  ]) {
+    assert.throws(use, /already been used/)
+  }
+  graph.to(node)
+  assert.equal(await graph.compile().start('result'), 'result')
+
+  const direct = pipe()
+  const output = direct.then(value => value).map(value => value + 1).map(value => value * 2)
+  assert.throws(() => output.branchBy(''), /Branch path/)
+  output.then(value => `${value}`).end()
+  assert.throws(() => output.branchBy('kind'), /already been used/)
+  assert.equal(await direct.compile().start(2), '6')
+})
+
+test('Общие мапперы выполняются один раз и передают один результат гвардам и плечу', async () => {
+  const graph = pipe()
+  const trace = []
+  const input = { value: 'input' }
+  const intermediate = Promise.resolve(input)
+  const mapped = {
+    get kind() {
+      trace.push('path')
+      return 'ready'
+    },
+  }
+  graph.then(value => value)
+    .map(function (value) {
+      assert.equal(this, undefined)
+      assert.equal(value, input)
+      trace.push('map 1')
+      return intermediate
+    })
+    .map(value => {
+      assert.equal(value, intermediate)
+      trace.push('map 2')
+      return mapped
+    })
+    .branchBy('kind')
+    .case('ready').when(value => {
+      assert.equal(value, mapped)
+      trace.push('when 1')
+      return false
+    }).map(() => assert.fail('маппер первого плеча')).end()
+    .when(value => {
+      assert.equal(value, mapped)
+      trace.push('when 2')
+      return true
+    }).andWhen(value => {
+      assert.equal(value, mapped)
+      trace.push('andWhen')
+      return true
+    }).map(value => {
+      assert.equal(value, mapped)
+      trace.push('arm map')
+      return value
+    }).end()
+    .otherwise().map(() => assert.fail('маппер запасного плеча')).end()
+
+  assert.equal(await graph.compile().start(input), mapped)
+  assert.deepEqual(trace, ['map 1', 'map 2', 'path', 'when 1', 'path', 'when 2', 'andWhen', 'arm map'])
+})
+
+test('После общих мапперов работают otherwise, fail и ошибка маршрутизации', async () => {
+  function build(complete) {
+    const graph = pipe()
+    const branch = graph.then(value => value).map(makeValue => makeValue()).branchBy('kind')
+      .case('ready').when(() => false).end()
+      .case('fail').map(value => value.reason).fail()
+    complete(branch)
+    return graph.compile().start
+  }
+
+  const fallback = build(branch => branch.otherwise().end())
+  const failingFallback = build(branch => branch.otherwise().fail())
+  const exhaustive = build(branch => branch.exhaustive())
+  let calls = 0
+  const mapped = { kind: 'ready' }
+  const makeMapped = () => {
+    calls++
+    return mapped
+  }
+  assert.equal(await fallback(makeMapped), mapped)
+  await assert.rejects(failingFallback(makeMapped), error => error instanceof PipeFailure && Object.is(error.cause, mapped))
+  await assert.rejects(exhaustive(makeMapped), isRoutingError('kind'))
+  assert.equal(calls, 3)
+  const reason = Promise.resolve('reason')
+  await assert.rejects(exhaustive(() => ({ kind: 'fail', reason })), error =>
+    error instanceof PipeFailure && Object.is(error.cause, reason))
+  assert.equal(await fallback(() => undefined), undefined)
+})
+
+test('Сбой общего маппера прерывает прогон до выбора плеча и сохраняет исходную причину', async () => {
+  const trace = []
+  const graph = pipe()
+  const target = graph.node(() => { trace.push('target') })
+  target.end()
+  graph.then(reason => ({
+    reason,
+    get kind() {
+      trace.push('path')
+      return 'ready'
+    },
+  }))
+    .map(value => value)
+    .map(value => { throw value.reason })
+    .map(value => {
+      trace.push('later map')
+      return value
+    })
+    .branchBy('kind')
+    .case('ready').when(() => {
+      trace.push('when')
+      return true
+    }).to(target)
+    .otherwise().to(target)
+
+  const { start } = graph.compile()
+  const objectReason = {
+    get message() {
+      trace.push('reason.message')
+      return 'reason'
+    },
+  }
+  for (const reason of [undefined, null, objectReason]) {
+    await assert.rejects(start(reason), error => Object.is(error, reason))
+    assert.deepEqual(trace, [])
+  }
+})
+
+test('Мапперы ветвления выполняются заново на самопереходе и отдельно в каждом прогоне', async () => {
+  const graph = pipe()
+  const work = graph.node(async value => value)
+  const trace = []
+  graph.to(work)
+  work.map(value => {
+    trace.push([value.id, value.remaining])
+    return { kind: value.remaining > 0 ? 'again' : 'done', value }
+  }).branchBy('kind')
+    .case('again').map(({ value }) => {
+      value.remaining--
+      return value
+    }).to(work)
+    .case('done').map(({ value }) => value.id).end()
+    .exhaustive()
+
+  const { start } = graph.compile()
+  assert.deepEqual(await Promise.all([start({ id: 'a', remaining: 2 }), start({ id: 'b', remaining: 0 })]), ['a', 'b'])
+  assert.deepEqual(trace.filter(([id]) => id === 'a'), [['a', 2], ['a', 1], ['a', 0]])
+  assert.deepEqual(trace.filter(([id]) => id === 'b'), [['b', 0]])
+})

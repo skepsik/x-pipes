@@ -2,9 +2,13 @@ import { createActor, fromPromise, setup } from 'xstate'
 import { PipeEngineError, PipeFailure, PipeRoutingError } from './errors.js'
 import type { Branching, CompiledGraph, Edge, Operation } from './types.js'
 
-type RunState = { failure?: { reason: unknown } }
+type DoneEvent = { type: string; output?: unknown }
+type RunState = {
+  failure?: { reason: unknown }
+  branchInput?: { event: DoneEvent; value: unknown }
+}
 type SlotContext = { slot: unknown; run: RunState }
-type DoneArgs = { context: SlotContext; event: { output: unknown } }
+type DoneArgs = { context: SlotContext; event: DoneEvent }
 
 function stateKey(target: Edge['target']) {
   return typeof target === 'number' ? `step-${target}` : 'final'
@@ -20,7 +24,7 @@ function failTransition(run: RunState, reason: unknown): never {
   abortTransition()
 }
 
-function transferEdge({ mappers, target }: Edge, value: unknown, run: RunState) {
+function applyMappers(mappers: readonly Operation[], value: unknown, run: RunState) {
   for (const map of mappers) {
     if (run.failure) abortTransition()
     try {
@@ -30,6 +34,11 @@ function transferEdge({ mappers, target }: Edge, value: unknown, run: RunState) 
     }
   }
   if (run.failure) abortTransition()
+  return value
+}
+
+function transferEdge({ mappers, target }: Edge, input: unknown, run: RunState) {
+  const value = applyMappers(mappers, input, run)
   if (target === 'fail') failTransition(run, new PipeFailure(value))
   return value
 }
@@ -42,13 +51,19 @@ function readPath(segments: readonly string[], value: unknown) {
   return value
 }
 
-function buildGuard(segments: readonly string[], { literal, predicates }: Branching['arms'][number]) {
-  return ({ context: { run }, event: { output } }: DoneArgs) => {
+function buildGuard(
+  segments: readonly string[],
+  { literal, predicates }: Branching['arms'][number],
+  readInput: (args: DoneArgs) => unknown,
+) {
+  return (args: DoneArgs) => {
+    const { run } = args.context
     if (run.failure) abortTransition()
+    const value = readInput(args)
     try {
-      if (readPath(segments, output) !== literal) return false
+      if (readPath(segments, value) !== literal) return false
       for (const predicate of predicates) {
-        if (!predicate(output as never)) return false
+        if (!predicate(value as never)) return false
       }
       return true
     } catch (reason) {
@@ -86,27 +101,44 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     actors,
   })
 
-  function buildDoneTransition(edge: Edge, source: number) {
+  function buildDoneTransition(edge: Edge, source: number, readInput = ({ event }: DoneArgs) => event.output) {
     return {
       target: stateKey(edge.target),
       reenter: edge.target === source,
-      actions: machineSetup.assign(({ context, event }) => ({
-        slot: transferEdge(edge, event.output, context.run),
+      actions: machineSetup.assign((args) => ({
+        slot: transferEdge(edge, readInput(args), args.context.run),
       })),
     }
   }
 
   function buildBranchTransitions(branch: Branching, source: number) {
+    function readInput({ context: { run }, event }: DoneArgs) {
+      if (branch.mappers.length === 0) return event.output
+      if (run.branchInput?.event === event) return run.branchInput.value
+      const value = applyMappers(branch.mappers, event.output, run)
+      run.branchInput = { event, value }
+      return value
+    }
+
+    function takeInput(args: DoneArgs) {
+      const value = readInput(args)
+      delete args.context.run.branchInput
+      return value
+    }
+
     const fallback = branch.fallback === 'exhaustive'
       ? {
           target: 'final',
-          actions: machineSetup.assign(({ context }) => failTransition(context.run, new PipeRoutingError(branch.path))),
+          actions: machineSetup.assign(({ context: { run } }) => {
+            delete run.branchInput
+            return failTransition(run, new PipeRoutingError(branch.path))
+          }),
         }
-      : buildDoneTransition(branch.fallback, source)
+      : buildDoneTransition(branch.fallback, source, takeInput)
     return [
       ...branch.arms.map(arm => ({
-        ...buildDoneTransition(arm.edge, source),
-        guard: buildGuard(branch.segments, arm),
+        ...buildDoneTransition(arm.edge, source, takeInput),
+        guard: buildGuard(branch.segments, arm, readInput),
       })),
       fallback,
     ]
