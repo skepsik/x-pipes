@@ -16,6 +16,8 @@ export default createConfig(
       },
     },
   },
+  // Отдельный проект tsc с собственными зависимостями и отрицательными примерами.
+  { ignores: ['tests/schema-api/**/*.ts'] },
   {
     languageOptions: {
       globals: globals.node,

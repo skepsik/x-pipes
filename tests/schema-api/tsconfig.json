@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "skipLibCheck": false,
+    "rootDir": "..",
+    "paths": { "x-pipes": ["./dist/index.d.ts"] }
+  },
+  "include": ["../*.types.ts", "public.ts", "clean.ts", "model/*.d.ts"]
+}
