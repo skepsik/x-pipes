@@ -13,6 +13,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const root = new URL('../../', import.meta.url);
 const fixture = import.meta.dirname;
@@ -117,28 +118,36 @@ test('Собранный пакет типизируется и выполняе
     }
 
     copyFileSync(join(fixture, project.types), join(cwd, project.types));
+    const schemaApi = join(
+      fileURLToPath(root),
+      'tests/schema-api',
+      project.types,
+    );
+    copyFileSync(schemaApi, join(cwd, `schema-${project.types}`));
     if (project.name === 'clean') validateRootExports(cwd);
     for (const exact of ['false', 'true']) {
-      execFileSync(
-        process.execPath,
-        [
-          'node_modules/typescript/bin/tsc',
-          '--strict',
-          '--target',
-          'ES2022',
-          '--module',
-          project.module,
-          '--moduleResolution',
-          project.resolution,
-          '--skipLibCheck',
-          'false',
-          '--noEmit',
-          '--exactOptionalPropertyTypes',
-          exact,
-          project.types,
-        ],
-        { cwd, stdio: 'inherit' },
-      );
+      for (const types of [project.types, `schema-${project.types}`]) {
+        execFileSync(
+          process.execPath,
+          [
+            'node_modules/typescript/bin/tsc',
+            '--strict',
+            '--target',
+            'ES2022',
+            '--module',
+            project.module,
+            '--moduleResolution',
+            project.resolution,
+            '--skipLibCheck',
+            'false',
+            '--noEmit',
+            '--exactOptionalPropertyTypes',
+            exact,
+            types,
+          ],
+          { cwd, stdio: 'inherit' },
+        );
+      }
     }
 
     const runtime = `${project.name}.test.mjs`;

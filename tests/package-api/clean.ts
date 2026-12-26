@@ -3,12 +3,13 @@ import { PipeValidationError, pipe } from 'x-pipes';
 
 const check = (n: number): CheckResult<string> =>
   n ? { success: true } : { success: false, diagnostics: 'empty' };
-const options = { out: check, in: undefined } satisfies ActionOptions<
-  string,
-  number
->;
+const options = {
+  out: check,
+  in: undefined,
+  retryOut: undefined,
+} satisfies ActionOptions<string, number>;
 const g = pipe<string, number>();
-const step = g.then((x) => x.length, options);
+const step = g.then((x) => x.length, { ...options, retryOut: 1 });
 step
   .invalidOut()
   .map((value) => value.diagnostics.length)

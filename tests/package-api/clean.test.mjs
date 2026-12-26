@@ -13,17 +13,32 @@ test('Публичные экспорты и обычное продолжени
   ]);
   const graph = api.pipe();
   const node = graph.node((x) => x + 1);
-  const checked = graph.then((x) => x.length, {
-    out: (n) =>
-      n > 10 ? { success: true } : { diagnostics: 'short', success: false },
-  });
+  let attempts = 0;
+  let checks = 0;
+  const checked = graph.then(
+    (x) => {
+      attempts += 1;
+      return attempts === 1 ? 0 : x.length;
+    },
+    {
+      out: (n) => {
+        checks += 1;
+        return n > 10
+          ? { success: true }
+          : { diagnostics: 'short', success: false };
+      },
+      retryOut: 1,
+    },
+  );
   checked
     .invalidOut()
     .map(({ diagnostics }) => diagnostics.length)
     .end();
   checked.to(node);
   node.end();
-  assert.equal(await graph.compile().start('test'), 5);
+  assert.equal(await graph.compile().start('test-string'), 12);
+  assert.equal(attempts, 2);
+  assert.equal(checks, 2);
   assert.ok(
     new api.PipeValidationError('out', undefined) instanceof api.PipeError,
   );

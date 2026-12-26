@@ -76,6 +76,27 @@ const noOptions = g.node((x: string) => x.length);
 noOptions.end();
 g.node(() => 1, { in: undefined, out: num }).end();
 g.then((x) => x.length, { in: undefined, out: num }).end();
+g.node((x: string) => x.length, {
+  in: text,
+  out: undefined,
+  retryOut: undefined,
+}).end();
+g.then((x) => x.length, { in: text, retryOut: undefined }).end();
+const retried = g.then((x) => x.length, { out: num, retryOut: 1 });
+retried
+  .invalidOut()
+  .map(({ input }) => {
+    type Input = OK<Eq<typeof input, 'ok'>>;
+    return input.length;
+  })
+  .end();
+retried
+  .map((x) => {
+    type Output = OK<Eq<typeof x, number>>;
+    return x;
+  })
+  .end();
+g.node((x: string) => x.length, { out: num, retryOut: 0 }).end();
 
 g.node(() => '42', { out: parsed })
   .map((x) => {
@@ -239,6 +260,14 @@ g.then(() => {}, { out: num });
 g.node(() => '42', { out: callable });
 // @ts-expect-error опции должны задавать проверку
 g.node(() => 1, {});
+// @ts-expect-error retryOut требует out
+g.node(() => 1, { retryOut: 0 });
+// @ts-expect-error retryOut требует out
+g.node((x: string) => 1, { in: text, retryOut: 0 });
+// @ts-expect-error лимит должен быть числом
+g.node(() => 1, { out: num, retryOut: '1' });
+// @ts-expect-error retryOut требует out
+g.then((x) => x.length, { in: text, retryOut: 1 });
 // @ts-expect-error опции должны задавать проверку
 g.then(() => 1, { in: undefined, out: undefined });
 // @ts-expect-error несовместимая пользовательская проверка

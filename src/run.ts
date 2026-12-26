@@ -26,7 +26,7 @@ type RunState = {
   failure?: { reason: unknown };
   outputVerdict?: { event: DoneEvent; verdict: OutputVerdict };
 };
-type SlotContext = { run: RunState; slot: unknown };
+type SlotContext = { remaining: number; run: RunState; slot: unknown };
 
 export function buildStart<In, Out>(graph: CompiledGraph) {
   const actors = Object.fromEntries(
@@ -43,15 +43,24 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
   const types: { context?: SlotContext; input?: SlotContext } = {};
   const machineSetup = setup({ actors, types });
 
+  function enterTarget(edge: Edge, slot: unknown) {
+    return typeof edge.target === 'number'
+      ? { remaining: graph.steps[edge.target].checks.retryOut, slot }
+      : { slot };
+  }
+
   function buildDoneTransition(
     edge: Edge,
     source: number,
     readInput = ({ event }: DoneArgs) => event.output,
   ) {
     return {
-      actions: machineSetup.assign((args) => ({
-        slot: transferEdge(edge, readInput(args), args.context.run),
-      })),
+      actions: machineSetup.assign((args) =>
+        enterTarget(
+          edge,
+          transferEdge(edge, readInput(args), args.context.run),
+        ),
+      ),
       reenter: edge.target === source,
       target: stateKey(edge.target),
     };
@@ -117,6 +126,19 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     };
   }
 
+  function buildRetryOutTransition(check: RegisteredCheck, source: number) {
+    const readVerdict = buildOutputCheck(check);
+    return {
+      actions: machineSetup.assign(({ context }) => ({
+        remaining: context.remaining - 1,
+      })),
+      guard: (args: DoneArgs) =>
+        !readVerdict(args).success && args.context.remaining > 0,
+      reenter: true,
+      target: stateKey(source),
+    };
+  }
+
   const steps = graph.steps.map(
     ({ checks, continuation, invalidOut }, source) => {
       const ordinary =
@@ -125,6 +147,7 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
           : [buildDoneTransition(continuation, source)];
       const onDone = checks.out
         ? [
+            buildRetryOutTransition(checks.out, source),
             buildInvalidOutTransition(checks.out, invalidOut, source),
             ...ordinary,
           ]
@@ -144,9 +167,12 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
   const machine = machineSetup.createMachine({
     context: ({ input }) => input,
     initial: {
-      actions: machineSetup.assign(({ context }) => ({
-        slot: transferEdge(graph.entry, context.slot, context.run),
-      })),
+      actions: machineSetup.assign(({ context }) =>
+        enterTarget(
+          graph.entry,
+          transferEdge(graph.entry, context.slot, context.run),
+        ),
+      ),
       target: stateKey(graph.entry.target),
     },
     output: readSlot,
@@ -176,7 +202,9 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
       }
 
       try {
-        const actor = createActor(machine, { input: { run, slot: input } });
+        const actor = createActor(machine, {
+          input: { remaining: 0, run, slot: input },
+        });
         stop = () => {
           actor.stop();
         };
