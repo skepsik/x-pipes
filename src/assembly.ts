@@ -7,9 +7,11 @@ import type {
   Node,
   Operation,
   Pipe,
+  RegisteredChecks,
   Source,
 } from './types.js';
 
+import { readChecks } from './checks.js';
 import { PipeEngineError } from './errors.js';
 import { buildStart } from './run.js';
 
@@ -38,7 +40,11 @@ type DraftEdge = {
   mappers: Operation[];
   target?: 'fail' | 'final' | DraftNode;
 };
-type DraftNode = { action: Operation; continuation: DraftBranch | DraftEdge };
+type DraftNode = {
+  action: Operation;
+  checks: RegisteredChecks;
+  continuation: DraftBranch | DraftEdge;
+};
 
 type EdgePoint = {
   close: (target: NonNullable<DraftEdge['target']>) => void;
@@ -223,15 +229,17 @@ export function pipe<In, Out>(): Pipe<In, Out> {
     connectors: EdgePoint,
     point: Point,
   ): Omit<Source<Src, Out>, 'map'> {
+    function then(action: Operation, options?: unknown) {
+      point.validate();
+      const { source, target } = buildActionSource(action, readChecks(options));
+      connectors.close(target);
+      return source;
+    }
+
     return {
       end: (() => connectors.closeTerminal('final')) as Source<Src, Out>['end'],
       fail: () => connectors.closeTerminal('fail'),
-      then: <R>(action: (value: Src) => R) => {
-        point.validate();
-        const { source, target } = buildActionSource<Awaited<R>>(action);
-        connectors.close(target);
-        return source;
-      },
+      then: then,
       to: connectors.to,
     };
   }
@@ -282,17 +290,23 @@ export function pipe<In, Out>(): Pipe<In, Out> {
     };
   }
 
-  function buildActionSource<Src>(action: Operation): BuiltAction<Src, Out> {
+  function buildActionSource(
+    action: Operation,
+    checks: RegisteredChecks,
+  ): BuiltAction<unknown, Out> {
     const edge: DraftEdge = { mappers: [] };
-    const target: DraftNode = { action, continuation: edge };
+    const target: DraftNode = { action, checks, continuation: edge };
     nodes.push(target);
-    return { source: buildActionContinuation<Src>(target, edge), target };
+    return { source: buildActionContinuation(target, edge), target };
   }
 
-  function node<P, R>(action: (value: P) => R): Node<P, Awaited<R>, Out> {
+  function node(
+    action: Operation,
+    options?: unknown,
+  ): Node<unknown, unknown, Out> {
     validateOpen();
-    const { source, target } = buildActionSource<Awaited<R>>(action);
-    const handle: Node<P, Awaited<R>, Out> = {
+    const { source, target } = buildActionSource(action, readChecks(options));
+    const handle: Node<unknown, unknown, Out> = {
       ...source,
       in: (_value) => {},
     };
@@ -338,8 +352,9 @@ export function pipe<In, Out>(): Pipe<In, Out> {
 
     const graph: CompiledGraph = {
       entry: compileEdge(entry),
-      steps: nodes.map(({ action, continuation }) => ({
+      steps: nodes.map(({ action, checks, continuation }) => ({
         action,
+        checks,
         continuation:
           'path' in continuation
             ? compileBranch(continuation)
@@ -355,5 +370,9 @@ export function pipe<In, Out>(): Pipe<In, Out> {
     }
   }
 
-  return { ...buildSource<In>(entry), compile, node };
+  return {
+    ...buildSource<In>(entry),
+    compile,
+    node: node,
+  };
 }

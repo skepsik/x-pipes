@@ -1,0 +1,21 @@
+import type { ActionOptions, CheckResult } from 'x-pipes';
+import { PipeValidationError, pipe } from 'x-pipes';
+
+const check = (n: number): CheckResult<string> =>
+  n ? { success: true } : { success: false, diagnostics: 'empty' };
+const options = { out: check, in: undefined } satisfies ActionOptions<
+  string,
+  number
+>;
+const g = pipe<string, number>();
+const step = g.then((x) => x.length, options);
+step.end();
+const error = new PipeValidationError('in', null);
+const cause: unknown = error.cause;
+const boundary: 'in' | 'out' = error.boundary;
+const result: Promise<number> = g.compile().start('clean');
+
+const plain = pipe<string, number>();
+const node = plain.node<string, number>((x) => x.length, undefined);
+plain.then((x) => x, undefined).to(node);
+node.end();

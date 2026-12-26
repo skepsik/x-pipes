@@ -1,3 +1,15 @@
+import type { StandardSchemaV1 } from '@standard-schema/spec';
+
+export type ActionOptions<In, R> =
+  | {
+      readonly in: StandardSchemaV1 | UserCheck<In>;
+      readonly out?: undefined;
+    }
+  | {
+      readonly in?: StandardSchemaV1 | undefined | UserCheck<In>;
+      readonly out: OutCheck<R>;
+    };
+
 export interface ActionSource<Src, Out>
   extends Branch<Src, Out>, Source<Src, Out> {
   map: <R>(fn: (value: Src) => R) => ActionSource<R, Out>;
@@ -15,10 +27,15 @@ export interface Branching {
   readonly segments: readonly string[];
 }
 
+export type CheckResult<D> =
+  | { readonly diagnostics: D; readonly success: false }
+  | { readonly success: true };
+
 export interface CompiledGraph {
   readonly entry: Edge;
   readonly steps: readonly {
     readonly action: Operation;
+    readonly checks: RegisteredChecks;
     readonly continuation: Branching | Edge;
   }[];
 }
@@ -40,14 +57,87 @@ export type Operation = (value: never) => unknown;
 
 export interface Pipe<In, Out> extends Source<In, Out> {
   compile: () => Machine<In, Out>;
-  node: <P, R>(action: (value: P) => R) => Node<P, Awaited<R>, Out>;
+  node: {
+    <P, R>(
+      action: (value: P) => R,
+      options: FunctionOptions<NoInfer<P>, R>,
+    ): Node<P, Awaited<R>, Out>;
+    <R, S extends StandardSchemaV1, C>(
+      action: ((value: NoInfer<StandardSchemaV1.InferInput<S>>) => R) &
+        CompatibleOutput<R, NoInfer<C>>,
+      options: { in: S; out: C & OutCheck<R> },
+    ): Node<StandardSchemaV1.InferInput<S>, CheckedOutput<R, C>, Out>;
+    <P, R, C>(
+      action: ((value: P) => R) & CompatibleOutput<R, NoInfer<C>>,
+      options: { in?: undefined | UserCheck<NoInfer<P>>; out: C & OutCheck<R> },
+    ): Node<P, CheckedOutput<R, C>, Out>;
+    <R, S extends StandardSchemaV1>(
+      action: (value: NoInfer<StandardSchemaV1.InferInput<S>>) => R,
+      options: { in: S; out?: undefined },
+    ): Node<StandardSchemaV1.InferInput<S>, Awaited<R>, Out>;
+    <P, R>(
+      action: (value: P) => R,
+      options?: undefined,
+    ): Node<P, Awaited<R>, Out>;
+    // Последняя перегрузка ставит диагностику несовместимого выхода на действие.
+    <P, R, Options extends ActionOptions<NoInfer<P>, NoInfer<R>>>(
+      action: ((value: CheckedInput<P, NoInfer<Options>>) => R) &
+        CompatibleOutput<R, NoInfer<Options['out']>>,
+      options: Options,
+    ): Node<CheckedInput<P, Options>, CheckedOutput<R, Options['out']>, Out>;
+  };
 }
+
+export type RegisteredCheck =
+  | { readonly check: UserCheck<unknown>; readonly format: 'function' }
+  | { readonly format: 'standard'; readonly schema: StandardSchemaV1 };
+
+export type RegisteredChecks = {
+  readonly in: RegisteredCheck | undefined;
+  readonly out: RegisteredCheck | undefined;
+};
 
 export interface Source<Src, Out> {
   end: End<Src, Out, void>;
   fail: () => void;
   map: <R>(fn: (value: Src) => R) => Source<R, Out>;
-  then: <R>(action: (value: Src) => R) => ActionSource<Awaited<R>, Out>;
+  then: {
+    <R>(
+      action: (value: Src) => R,
+      options: FunctionOptions<NoInfer<Src>, R>,
+    ): ActionSource<Awaited<R>, Out>;
+    <R, S extends StandardSchemaV1, C>(
+      action: ((value: NoInfer<StandardSchemaV1.InferInput<S>>) => R) &
+        CompatibleOutput<R, NoInfer<C>>,
+      options: CompatibleInput<Src, StandardSchemaV1.InferInput<S>> & {
+        in: S;
+        out: C & OutCheck<R>;
+      },
+    ): ActionSource<CheckedOutput<R, C>, Out>;
+    <R, C>(
+      action: ((value: Src) => R) & CompatibleOutput<R, NoInfer<C>>,
+      options: {
+        in?: undefined | UserCheck<NoInfer<Src>>;
+        out: C & OutCheck<R>;
+      },
+    ): ActionSource<CheckedOutput<R, C>, Out>;
+    <R, S extends StandardSchemaV1>(
+      action: (value: NoInfer<StandardSchemaV1.InferInput<S>>) => R,
+      options: CompatibleInput<Src, StandardSchemaV1.InferInput<S>> & {
+        in: S;
+        out?: undefined;
+      },
+    ): ActionSource<Awaited<R>, Out>;
+    <R>(
+      action: (value: Src) => R,
+      options?: undefined,
+    ): ActionSource<Awaited<R>, Out>;
+    <R, Options extends ActionOptions<NoInfer<Src>, NoInfer<R>>>(
+      action: ((value: CheckedInput<Src, NoInfer<Options>>) => R) &
+        CompatibleOutput<R, NoInfer<Options['out']>>,
+      options: CompatibleInput<Src, CheckedInput<Src, Options>> & Options,
+    ): ActionSource<CheckedOutput<R, Options['out']>, Out>;
+  };
   to: <S, R>(target: Node<Src, S, R>) => void;
 }
 
@@ -84,6 +174,25 @@ type Cases<T, Out, P extends string, Used = never> = {
       [value: V]
   ) => CaseArm<T, Out, P, Used, SelectedLiteral<Leaf<T, P>, V>>;
 };
+
+type CheckedInput<DefaultIn, Options> = Options extends {
+  readonly in: infer Schema extends StandardSchemaV1;
+}
+  ? StandardSchemaV1.InferInput<Schema>
+  : DefaultIn;
+
+type CheckedOutput<R, Check> = Check extends StandardSchemaV1
+  ? StandardSchemaV1.InferInput<Check>
+  : Awaited<R>;
+
+type CompatibleInput<Src, Input> = [Src] extends [Input] ? unknown : never;
+
+type CompatibleOutput<R, Check> = Check extends StandardSchemaV1
+  ? [Awaited<R>] extends [StandardSchemaV1.InferInput<Check>]
+    ? unknown
+    : (value: never) => never
+  : unknown;
+
 type End<Src, Out, Next> = [Src] extends [Out]
   ? () => Next
   : {
@@ -97,6 +206,13 @@ type Exhaustive<Missing> = [Missing] extends [never]
   : {
       readonly error: 'Non-exhaustive branching';
       readonly missing: Missing;
+    };
+
+type FunctionOptions<In, R> =
+  | { readonly in: UserCheck<In>; readonly out?: undefined }
+  | {
+      readonly in?: undefined | UserCheck<In>;
+      readonly out: UserCheck<Awaited<R>>;
     };
 
 type Guard<T> = (value: T) => boolean;
@@ -163,6 +279,8 @@ type NextCase<T, Out, P extends string, Used> = Cases<T, Out, P, Used> & {
   otherwise: () => Arm<T, Out, void>;
 };
 
+type OutCheck<R> = StandardSchemaV1 | UserCheck<Awaited<R>>;
+
 // Учитываем литерал дискриминатора, даже при более узком типе аргумента.
 type SelectedLiteral<Kind, Arg> = [Arg] extends [never]
   ? never
@@ -175,3 +293,7 @@ type Single<T, All = T> = T extends unknown
     ? T
     : never
   : never;
+
+type UserCheck<Value> = ((value: Value) => CheckResult<unknown>) & {
+  readonly '~standard'?: undefined;
+};

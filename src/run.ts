@@ -1,7 +1,14 @@
 import { createActor, fromPromise, setup } from 'xstate';
 
-import type { Branching, CompiledGraph, Edge, Operation } from './types.js';
+import type {
+  Branching,
+  CompiledGraph,
+  Edge,
+  Operation,
+  RegisteredCheck,
+} from './types.js';
 
+import { validateValue } from './checks.js';
 import { PipeEngineError, PipeFailure, PipeRoutingError } from './errors.js';
 
 type DoneArgs = { context: SlotContext; event: DoneEvent };
@@ -15,19 +22,17 @@ type SlotContext = { run: RunState; slot: unknown };
 export function buildStart<In, Out>(graph: CompiledGraph) {
   const actors = Object.fromEntries(
     graph.steps.map(
-      ({ action }, key) =>
+      ({ action, checks }, key) =>
         [
           stateKey(key),
           fromPromise(({ input }: { input: SlotContext }) =>
-            runAction(action, input),
+            runAction(action, checks.in, input),
           ),
         ] as const,
     ),
   );
-  const machineSetup = setup({
-    actors,
-    types: {},
-  });
+  const types: { context?: SlotContext; input?: SlotContext } = {};
+  const machineSetup = setup({ actors, types });
 
   function buildDoneTransition(
     edge: Edge,
@@ -36,18 +41,18 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
   ) {
     return {
       actions: machineSetup.assign((args) => ({
-        slot: transferEdge(
-          edge,
-          readInput(args as unknown as DoneArgs),
-          args.context.run as RunState,
-        ),
+        slot: transferEdge(edge, readInput(args), args.context.run),
       })),
       reenter: edge.target === source,
       target: stateKey(edge.target),
     };
   }
 
-  function buildBranchTransitions(branch: Branching, source: number) {
+  function buildBranchTransitions(
+    branch: Branching,
+    source: number,
+    checkOutput: ((args: DoneArgs) => boolean) | undefined,
+  ) {
     function readInput({ context: { run }, event }: DoneArgs) {
       if (branch.mappers.length === 0) return event.output;
       if (run.branchInput?.event === event) return run.branchInput.value;
@@ -66,45 +71,55 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
       branch.fallback === 'exhaustive'
         ? {
             actions: machineSetup.assign(({ context: { run } }) => {
-              delete (run as RunState).branchInput;
-              return failTransition(
-                run as RunState,
-                new PipeRoutingError(branch.path),
-              );
+              delete run.branchInput;
+              return failTransition(run, new PipeRoutingError(branch.path));
             }),
             target: 'final',
           }
         : buildDoneTransition(branch.fallback, source, takeInput);
     return [
-      ...branch.arms.map((arm) => ({
-        ...buildDoneTransition(arm.edge, source, takeInput),
-        guard: buildGuard(branch.segments, arm, readInput),
-      })),
+      ...branch.arms.map((arm, index) => {
+        const guard = buildGuard(branch.segments, arm, readInput);
+        return {
+          ...buildDoneTransition(arm.edge, source, takeInput),
+          // Отказ прерывает выбор; все последующие плечи уже имеют вердикт успеха.
+          guard:
+            index === 0 && checkOutput
+              ? (args: DoneArgs) => checkOutput(args) && guard(args)
+              : guard,
+        };
+      }),
       fallback,
     ];
   }
 
-  const steps = graph.steps.map(
-    ({ continuation }, source) =>
-      [
-        stateKey(source),
-        machineSetup.createStateConfig({
-          invoke: {
-            input: ({ context }) => context,
-            onDone:
-              'path' in continuation
-                ? buildBranchTransitions(continuation, source)
-                : buildDoneTransition(continuation, source),
-            src: stateKey(source),
-          },
-        }),
-      ] as const,
-  );
+  const steps = graph.steps.map(({ checks, continuation }, source) => {
+    const checkOutput = checks.out ? buildOutputGuard(checks.out) : undefined;
+    const onDone =
+      'path' in continuation
+        ? buildBranchTransitions(continuation, source, checkOutput)
+        : [
+            {
+              ...buildDoneTransition(continuation, source),
+              ...(checkOutput && { guard: checkOutput }),
+            },
+          ];
+    return [
+      stateKey(source),
+      machineSetup.createStateConfig({
+        invoke: {
+          input: ({ context }) => context,
+          onDone,
+          src: stateKey(source),
+        },
+      }),
+    ] as const;
+  });
   const machine = machineSetup.createMachine({
     context: ({ input }) => input,
     initial: {
       actions: machineSetup.assign(({ context }) => ({
-        slot: transferEdge(graph.entry, context.slot, context.run as RunState),
+        slot: transferEdge(graph.entry, context.slot, context.run),
       })),
       target: stateKey(graph.entry.target),
     },
@@ -213,6 +228,20 @@ function buildGuard(
   };
 }
 
+function buildOutputGuard(check: RegisteredCheck) {
+  return ({ context: { run }, event }: DoneArgs) => {
+    if (run.failure) abortTransition();
+    try {
+      validateValue(check, 'out', event.output, (reason) => {
+        run.failure ??= { reason };
+      });
+      return true;
+    } catch (reason) {
+      return failTransition(run, reason);
+    }
+  };
+}
+
 function failTransition(run: RunState, reason: unknown): never {
   run.failure ??= { reason };
   // XState читает message исключения из гварда; исходная причина остаётся в прогоне.
@@ -235,10 +264,18 @@ function readSlot({ context }: { context: SlotContext }) {
   return context.slot;
 }
 
-function runAction(action: Operation, { run, slot }: SlotContext) {
+function runAction(
+  action: Operation,
+  check: RegisteredCheck | undefined,
+  { run, slot }: SlotContext,
+) {
   const result = (async () => {
     if (run.failure) abortTransition();
     try {
+      if (check)
+        validateValue(check, 'in', slot, (reason) => {
+          run.failure ??= { reason };
+        });
       return await action(slot as never);
     } catch (reason) {
       run.failure ??= { reason };
