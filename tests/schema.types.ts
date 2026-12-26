@@ -2,7 +2,7 @@
   @typescript-eslint/no-unsafe-call,
   @typescript-eslint/no-unused-expressions -- зонды с намеренно неверными выражениями */
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import type { CheckResult, Node, Source } from 'x-pipes';
+import type { ActionOptions, CheckResult, Node, Source } from 'x-pipes';
 
 import { pipe } from 'x-pipes';
 
@@ -150,4 +150,43 @@ declare const numeric: StandardSchemaV1<number>;
     .map((value) => value.value)
     .end()
     .exhaustive();
+}
+
+{
+  const graph = pipe<'ok', number>();
+  const retried = graph.then((value) => value.length, {
+    out: numeric,
+    retryOut: 1,
+  });
+  retried.invalidOut().map((value) => {
+    type _Input = Expect<Equal<typeof value.input, 'ok'>>;
+    return value.input.length;
+  });
+  retried.map((value) => {
+    type _Output = Expect<Equal<typeof value, number>>;
+    return value;
+  });
+  graph.node((value: string) => value.length, {
+    in: text,
+    out: numeric,
+    retryOut: undefined,
+  });
+  graph.then((value) => value.length, {
+    in: text,
+    out: undefined,
+    retryOut: undefined,
+  });
+  const options = {
+    out: numeric,
+    retryOut: 0,
+  } satisfies ActionOptions<string, number>;
+  graph.node((value: string) => value.length, options);
+  // @ts-expect-error — retryOut требует out
+  graph.node(() => 1, { retryOut: 0 });
+  // @ts-expect-error — in недостаточно для повторов
+  graph.node((_value: string) => 1, { in: text, retryOut: 0 });
+  // @ts-expect-error — лимит должен быть числом
+  graph.node(() => 1, { out: numeric, retryOut: '1' });
+  // @ts-expect-error — retryOut требует out
+  graph.then((value) => value.length, { in: text, retryOut: 1 });
 }

@@ -4,10 +4,12 @@ export type ActionOptions<In, R> =
   | {
       readonly in: StandardSchemaV1 | UserCheck<In>;
       readonly out?: undefined;
+      readonly retryOut?: undefined;
     }
   | {
       readonly in?: StandardSchemaV1 | undefined | UserCheck<In>;
       readonly out: OutCheck<R>;
+      readonly retryOut?: number | undefined;
     };
 
 export interface ActionSource<Src, Out>
@@ -66,16 +68,24 @@ export interface Pipe<In, Out> extends Source<In, Out> {
     <R, S extends StandardSchemaV1, C>(
       action: ((value: NoInfer<StandardSchemaV1.InferInput<S>>) => R) &
         CompatibleOutput<R, NoInfer<C>>,
-      options: { in: S; out: C & OutCheck<R> },
+      options: {
+        in: S;
+        out: C & OutCheck<R>;
+        retryOut?: number | undefined;
+      },
     ): InvalidOut<StandardSchemaV1.InferInput<S>, C, Out> &
       Node<StandardSchemaV1.InferInput<S>, CheckedOutput<R, C>, Out>;
     <P, R, C>(
       action: ((value: P) => R) & CompatibleOutput<R, NoInfer<C>>,
-      options: { in?: undefined | UserCheck<NoInfer<P>>; out: C & OutCheck<R> },
+      options: {
+        in?: undefined | UserCheck<NoInfer<P>>;
+        out: C & OutCheck<R>;
+        retryOut?: number | undefined;
+      },
     ): InvalidOut<P, C, Out> & Node<P, CheckedOutput<R, C>, Out>;
     <R, S extends StandardSchemaV1>(
       action: (value: NoInfer<StandardSchemaV1.InferInput<S>>) => R,
-      options: { in: S; out?: undefined },
+      options: { in: S; out?: undefined; retryOut?: undefined },
     ): Node<StandardSchemaV1.InferInput<S>, Awaited<R>, Out>;
     <P, R>(
       action: (value: P) => R,
@@ -98,6 +108,7 @@ export type RegisteredCheck =
 export type RegisteredChecks = {
   readonly in: RegisteredCheck | undefined;
   readonly out: RegisteredCheck | undefined;
+  readonly retryOut: number;
 };
 
 export interface Source<Src, Out> {
@@ -115,6 +126,7 @@ export interface Source<Src, Out> {
       options: CompatibleInput<Src, StandardSchemaV1.InferInput<S>> & {
         in: S;
         out: C & OutCheck<R>;
+        retryOut?: number | undefined;
       },
     ): ActionSource<CheckedOutput<R, C>, Out> &
       InvalidOut<StandardSchemaV1.InferInput<S>, C, Out>;
@@ -123,6 +135,7 @@ export interface Source<Src, Out> {
       options: {
         in?: undefined | UserCheck<NoInfer<Src>>;
         out: C & OutCheck<R>;
+        retryOut?: number | undefined;
       },
     ): ActionSource<CheckedOutput<R, C>, Out> & InvalidOut<Src, C, Out>;
     <R, S extends StandardSchemaV1>(
@@ -130,6 +143,7 @@ export interface Source<Src, Out> {
       options: CompatibleInput<Src, StandardSchemaV1.InferInput<S>> & {
         in: S;
         out?: undefined;
+        retryOut?: undefined;
       },
     ): ActionSource<Awaited<R>, Out>;
     <R>(
@@ -220,10 +234,15 @@ type FailureDiagnostics<Result> = Result extends { success: true }
     : never;
 
 type FunctionOptions<In, R> =
-  | { readonly in: UserCheck<In>; readonly out?: undefined }
+  | {
+      readonly in: UserCheck<In>;
+      readonly out?: undefined;
+      readonly retryOut?: undefined;
+    }
   | {
       readonly in?: undefined | UserCheck<In>;
       readonly out: UserCheck<Awaited<R>>;
+      readonly retryOut?: number | undefined;
     };
 
 type Guard<T> = (value: T) => boolean;
@@ -232,7 +251,7 @@ type Guarded<T, Out, Next> = Arm<T, Out, Next> & {
   andWhen: (fn: Guard<T>) => Guarded<T, Out, Next>;
 };
 
-type InvalidOut<In, Check, Out> = undefined extends Check
+type InvalidOut<In, Check, Out> = [Check] extends [undefined]
   ? unknown
   : {
       invalidOut: () => Source<

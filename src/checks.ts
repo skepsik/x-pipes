@@ -5,17 +5,26 @@ import { types } from 'node:util';
 import type { RegisteredCheck, RegisteredChecks } from './types.js';
 
 export function readChecks(options: unknown): RegisteredChecks {
-  if (options === undefined) return { in: undefined, out: undefined };
+  if (options === undefined)
+    return { in: undefined, out: undefined, retryOut: 0 };
   if (!isObject(options)) throw new TypeError('Expected action options');
 
-  const { in: input, out: output } = options;
+  const { in: input, out: output, retryOut } = options;
   if (input === undefined && output === undefined)
     throw new TypeError('Expected at least one action check');
 
-  return {
+  const checks = {
     in: input === undefined ? undefined : readCheck(input),
     out: output === undefined ? undefined : readCheck(output),
   };
+  if (retryOut === undefined) return { ...checks, retryOut: 0 };
+  if (checks.out === undefined)
+    throw new TypeError('retryOut requires an output check');
+  if (typeof retryOut !== 'number')
+    throw new TypeError('retryOut must be a number');
+  if (!Number.isSafeInteger(retryOut) || retryOut < 0)
+    throw new RangeError('retryOut must be a non-negative safe integer');
+  return { ...checks, retryOut };
 }
 
 export function runCheck(
