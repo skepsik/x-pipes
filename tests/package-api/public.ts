@@ -22,6 +22,17 @@ const node = g.node(
   { in: text, out: num },
 );
 g.to(node);
+node
+  .invalidOut()
+  .map(({ input, diagnostics }) => {
+    type Input = OK<Eq<typeof input, string>>;
+    type Issues = OK<
+      Eq<typeof diagnostics, StandardSchemaV1.FailureResult['issues']>
+    >;
+    diagnostics[0]?.path;
+    return input;
+  })
+  .to(node);
 node.end();
 
 g.then(
@@ -31,7 +42,16 @@ g.then(
   },
   { in: text, out: num },
 ).end();
-g.then((x: unknown) => 1 as const, { in: text, out: num })
+const wideThen = g.then((x: unknown) => 1 as const, { in: text, out: num });
+wideThen
+  .invalidOut()
+  .map(({ input, diagnostics }) => {
+    type Input = OK<Eq<typeof input, string>>;
+    diagnostics[0]?.path;
+    return input.length;
+  })
+  .end();
+wideThen
   .map((x) => {
     type Output = OK<Eq<typeof x, number>>;
     return x;
@@ -39,10 +59,21 @@ g.then((x: unknown) => 1 as const, { in: text, out: num })
   .end();
 
 const broad = g.node((x: unknown) => 1, { in: text, out: num });
-type Broad = OK<Eq<typeof broad, Node<string, number, number>>>;
+const _broadNode: Node<string, number, number> = broad;
+broad
+  .invalidOut()
+  .map((value) => {
+    type Input = OK<Eq<typeof value.input, string>>;
+    return 0;
+  })
+  .end();
 
-g.node((x) => x.length, { in: text, out: undefined }).end();
-g.then((x) => x.length, { in: text, out: undefined }).end();
+const inputOnlyNode = g.node((x) => x.length, { in: text, out: undefined });
+inputOnlyNode.end();
+const inputOnlyThen = g.then((x) => x.length, { in: text, out: undefined });
+inputOnlyThen.end();
+const noOptions = g.node((x: string) => x.length);
+noOptions.end();
 g.node(() => 1, { in: undefined, out: num }).end();
 g.then((x) => x.length, { in: undefined, out: num }).end();
 
@@ -119,7 +150,7 @@ g.then((x) => x.length, {
 }).end();
 
 const voidNode = pipe<void, void>().node(() => {}, { out: z.void() });
-type Void = OK<Eq<typeof voidNode, Node<unknown, void, void>>>;
+const _voidNode: Node<unknown, void, void> = voidNode;
 pipe<void, void>()
   .then(() => {}, { out: z.void() })
   .end();
@@ -231,3 +262,67 @@ g.node(
   (x: string) => x,
   { in: () => ({ success: true }), out: num },
 );
+g.then(
+  async (x) => {
+    type Input = OK<Eq<typeof x, 'ok'>>;
+    return x.length;
+  },
+  {
+    out: (n) => {
+      type Output = OK<Eq<typeof n, number>>;
+      return n
+        ? { success: true }
+        : { success: false, diagnostics: { code: 1 } };
+    },
+  },
+)
+  .invalidOut()
+  .map(({ input, diagnostics }) => {
+    type Diagnostics = OK<Eq<typeof diagnostics, { code: number }>>;
+    type Input = OK<Eq<typeof input, 'ok'>>;
+    return diagnostics.code;
+  })
+  .end();
+g.node((x: string) => x.length, {
+  in: (x) => {
+    type Input = OK<Eq<typeof x, string>>;
+    return { success: true };
+  },
+  out: (x) => {
+    type Output = OK<Eq<typeof x, number>>;
+    return { success: false, diagnostics: 'err' };
+  },
+})
+  .invalidOut()
+  .map((value) => {
+    type Diagnostics = OK<Eq<typeof value.diagnostics, string>>;
+    return value.input.length;
+  })
+  .end();
+const undefinedDiagnostics = g.node((x: string) => x.length, {
+  in: text,
+  out: (x) => {
+    type Output = OK<Eq<typeof x, number>>;
+    return { success: false, diagnostics: undefined };
+  },
+});
+undefinedDiagnostics
+  .invalidOut()
+  .map((value) => {
+    type Diagnostics = OK<Eq<typeof value.diagnostics, undefined>>;
+    return value.input.length;
+  })
+  .end();
+undefinedDiagnostics.end();
+// @ts-expect-error без out коннектор недоступен
+inputOnlyNode.invalidOut();
+// @ts-expect-error без out коннектор недоступен
+inputOnlyThen.invalidOut();
+// @ts-expect-error без опций коннектор недоступен
+noOptions.invalidOut();
+// @ts-expect-error после map коннектор недоступен
+node.map((x) => x).invalidOut();
+// @ts-expect-error на ребре несоответствия нет branchBy
+node.invalidOut().branchBy('input');
+// @ts-expect-error на ребре несоответствия нет повторного invalidOut
+node.invalidOut().invalidOut();

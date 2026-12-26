@@ -23,7 +23,9 @@ type ArmPoint<Next> = {
   to: (handle: object) => Next;
 };
 type BuiltAction<Src, Out> = {
-  source: ActionSource<Src, Out>;
+  source: ActionSource<Src, Out> & {
+    invalidOut?: () => Source<unknown, Out>;
+  };
   target: DraftNode;
 };
 type CasePoint = { case: (literal: string) => OpenCase };
@@ -44,6 +46,7 @@ type DraftNode = {
   action: Operation;
   checks: RegisteredChecks;
   continuation: DraftBranch | DraftEdge;
+  invalidOut?: DraftEdge;
 };
 
 type EdgePoint = {
@@ -259,8 +262,8 @@ export function pipe<In, Out>(): Pipe<In, Out> {
   function buildActionContinuation<Src>(
     target: DraftNode,
     edge: DraftEdge,
+    point = buildPoint(),
   ): ActionSource<Src, Out> {
-    const point = buildPoint();
     const connectors = buildEdgePoint(edge, point);
     const branchBy = (path: string) => {
       point.validate();
@@ -296,8 +299,24 @@ export function pipe<In, Out>(): Pipe<In, Out> {
   ): BuiltAction<unknown, Out> {
     const edge: DraftEdge = { mappers: [] };
     const target: DraftNode = { action, checks, continuation: edge };
+    const point = buildPoint();
+    const source = buildActionContinuation(target, edge, point);
     nodes.push(target);
-    return { source: buildActionContinuation(target, edge), target };
+    if (checks.out === undefined) return { source, target };
+    return {
+      source: {
+        ...source,
+        invalidOut: () => {
+          point.validate();
+          if (target.invalidOut !== undefined)
+            throw new Error('Invalid output edge has already been opened');
+          const invalidEdge: DraftEdge = { mappers: [] };
+          target.invalidOut = invalidEdge;
+          return buildSource(invalidEdge);
+        },
+      },
+      target,
+    };
   }
 
   function node(
@@ -352,13 +371,15 @@ export function pipe<In, Out>(): Pipe<In, Out> {
 
     const graph: CompiledGraph = {
       entry: compileEdge(entry),
-      steps: nodes.map(({ action, checks, continuation }) => ({
+      steps: nodes.map(({ action, checks, continuation, invalidOut }) => ({
         action,
         checks,
         continuation:
           'path' in continuation
             ? compileBranch(continuation)
             : compileEdge(continuation),
+        invalidOut:
+          invalidOut === undefined ? undefined : compileEdge(invalidOut),
       })),
     };
     try {

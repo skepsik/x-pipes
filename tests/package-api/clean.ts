@@ -9,7 +9,15 @@ const options = { out: check, in: undefined } satisfies ActionOptions<
 >;
 const g = pipe<string, number>();
 const step = g.then((x) => x.length, options);
+step
+  .invalidOut()
+  .map((value) => value.diagnostics.length)
+  .end();
 step.end();
+const withoutOut = g.node((x: string) => x.length);
+withoutOut.end();
+// @ts-expect-error без out коннектор недоступен
+withoutOut.invalidOut();
 const error = new PipeValidationError('in', null);
 const cause: unknown = error.cause;
 const boundary: 'in' | 'out' = error.boundary;

@@ -37,6 +37,7 @@ export interface CompiledGraph {
     readonly action: Operation;
     readonly checks: RegisteredChecks;
     readonly continuation: Branching | Edge;
+    readonly invalidOut: Edge | undefined;
   }[];
 }
 
@@ -58,19 +59,20 @@ export type Operation = (value: never) => unknown;
 export interface Pipe<In, Out> extends Source<In, Out> {
   compile: () => Machine<In, Out>;
   node: {
-    <P, R>(
+    <P, R, Options extends FunctionOptions<NoInfer<P>, R>>(
       action: (value: P) => R,
-      options: FunctionOptions<NoInfer<P>, R>,
-    ): Node<P, Awaited<R>, Out>;
+      options: Options,
+    ): InvalidOut<P, Options['out'], Out> & Node<P, Awaited<R>, Out>;
     <R, S extends StandardSchemaV1, C>(
       action: ((value: NoInfer<StandardSchemaV1.InferInput<S>>) => R) &
         CompatibleOutput<R, NoInfer<C>>,
       options: { in: S; out: C & OutCheck<R> },
-    ): Node<StandardSchemaV1.InferInput<S>, CheckedOutput<R, C>, Out>;
+    ): InvalidOut<StandardSchemaV1.InferInput<S>, C, Out> &
+      Node<StandardSchemaV1.InferInput<S>, CheckedOutput<R, C>, Out>;
     <P, R, C>(
       action: ((value: P) => R) & CompatibleOutput<R, NoInfer<C>>,
       options: { in?: undefined | UserCheck<NoInfer<P>>; out: C & OutCheck<R> },
-    ): Node<P, CheckedOutput<R, C>, Out>;
+    ): InvalidOut<P, C, Out> & Node<P, CheckedOutput<R, C>, Out>;
     <R, S extends StandardSchemaV1>(
       action: (value: NoInfer<StandardSchemaV1.InferInput<S>>) => R,
       options: { in: S; out?: undefined },
@@ -84,7 +86,8 @@ export interface Pipe<In, Out> extends Source<In, Out> {
       action: ((value: CheckedInput<P, NoInfer<Options>>) => R) &
         CompatibleOutput<R, NoInfer<Options['out']>>,
       options: Options,
-    ): Node<CheckedInput<P, Options>, CheckedOutput<R, Options['out']>, Out>;
+    ): InvalidOut<CheckedInput<P, Options>, Options['out'], Out> &
+      Node<CheckedInput<P, Options>, CheckedOutput<R, Options['out']>, Out>;
   };
 }
 
@@ -102,10 +105,10 @@ export interface Source<Src, Out> {
   fail: () => void;
   map: <R>(fn: (value: Src) => R) => Source<R, Out>;
   then: {
-    <R>(
+    <R, Options extends FunctionOptions<NoInfer<Src>, R>>(
       action: (value: Src) => R,
-      options: FunctionOptions<NoInfer<Src>, R>,
-    ): ActionSource<Awaited<R>, Out>;
+      options: Options,
+    ): ActionSource<Awaited<R>, Out> & InvalidOut<Src, Options['out'], Out>;
     <R, S extends StandardSchemaV1, C>(
       action: ((value: NoInfer<StandardSchemaV1.InferInput<S>>) => R) &
         CompatibleOutput<R, NoInfer<C>>,
@@ -113,14 +116,15 @@ export interface Source<Src, Out> {
         in: S;
         out: C & OutCheck<R>;
       },
-    ): ActionSource<CheckedOutput<R, C>, Out>;
+    ): ActionSource<CheckedOutput<R, C>, Out> &
+      InvalidOut<StandardSchemaV1.InferInput<S>, C, Out>;
     <R, C>(
       action: ((value: Src) => R) & CompatibleOutput<R, NoInfer<C>>,
       options: {
         in?: undefined | UserCheck<NoInfer<Src>>;
         out: C & OutCheck<R>;
       },
-    ): ActionSource<CheckedOutput<R, C>, Out>;
+    ): ActionSource<CheckedOutput<R, C>, Out> & InvalidOut<Src, C, Out>;
     <R, S extends StandardSchemaV1>(
       action: (value: NoInfer<StandardSchemaV1.InferInput<S>>) => R,
       options: CompatibleInput<Src, StandardSchemaV1.InferInput<S>> & {
@@ -136,7 +140,8 @@ export interface Source<Src, Out> {
       action: ((value: CheckedInput<Src, NoInfer<Options>>) => R) &
         CompatibleOutput<R, NoInfer<Options['out']>>,
       options: CompatibleInput<Src, CheckedInput<Src, Options>> & Options,
-    ): ActionSource<CheckedOutput<R, Options['out']>, Out>;
+    ): ActionSource<CheckedOutput<R, Options['out']>, Out> &
+      InvalidOut<CheckedInput<Src, Options>, Options['out'], Out>;
   };
   to: <S, R>(target: Node<Src, S, R>) => void;
 }
@@ -208,6 +213,12 @@ type Exhaustive<Missing> = [Missing] extends [never]
       readonly missing: Missing;
     };
 
+type FailureDiagnostics<Result> = Result extends { success: true }
+  ? never
+  : Result extends { diagnostics: infer D }
+    ? D
+    : never;
+
 type FunctionOptions<In, R> =
   | { readonly in: UserCheck<In>; readonly out?: undefined }
   | {
@@ -220,6 +231,15 @@ type Guard<T> = (value: T) => boolean;
 type Guarded<T, Out, Next> = Arm<T, Out, Next> & {
   andWhen: (fn: Guard<T>) => Guarded<T, Out, Next>;
 };
+
+type InvalidOut<In, Check, Out> = undefined extends Check
+  ? unknown
+  : {
+      invalidOut: () => Source<
+        { diagnostics: OutDiagnostics<Check>; input: In },
+        Out
+      >;
+    };
 
 type IsLiteral<T> = T extends string
   ? // eslint-disable-next-line @typescript-eslint/no-empty-object-type -- литеральность ключа, не тип объекта
@@ -280,6 +300,12 @@ type NextCase<T, Out, P extends string, Used> = Cases<T, Out, P, Used> & {
 };
 
 type OutCheck<R> = StandardSchemaV1 | UserCheck<Awaited<R>>;
+
+type OutDiagnostics<C> = C extends StandardSchemaV1
+  ? StandardSchemaV1.FailureResult['issues']
+  : C extends (value: never) => infer Result
+    ? FailureDiagnostics<Result>
+    : never;
 
 // Учитываем литерал дискриминатора, даже при более узком типе аргумента.
 type SelectedLiteral<Kind, Arg> = [Arg] extends [never]

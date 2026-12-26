@@ -13,7 +13,15 @@ test('Публичные экспорты и обычное продолжени
   ]);
   const graph = api.pipe();
   const node = graph.node((x) => x + 1);
-  graph.then((x) => x.length, { out: () => ({ success: true }) }).to(node);
+  const checked = graph.then((x) => x.length, {
+    out: (n) =>
+      n > 10 ? { success: true } : { diagnostics: 'short', success: false },
+  });
+  checked
+    .invalidOut()
+    .map(({ diagnostics }) => diagnostics.length)
+    .end();
+  checked.to(node);
   node.end();
   assert.equal(await graph.compile().start('test'), 5);
   assert.ok(

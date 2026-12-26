@@ -8,14 +8,23 @@ import type {
   RegisteredCheck,
 } from './types.js';
 
-import { validateValue } from './checks.js';
-import { PipeEngineError, PipeFailure, PipeRoutingError } from './errors.js';
+import { runCheck } from './checks.js';
+import {
+  PipeEngineError,
+  PipeFailure,
+  PipeRoutingError,
+  PipeValidationError,
+} from './errors.js';
 
 type DoneArgs = { context: SlotContext; event: DoneEvent };
 type DoneEvent = { output?: unknown; type: string };
+type OutputVerdict =
+  | { readonly diagnostics: unknown; readonly success: false }
+  | { readonly success: true };
 type RunState = {
   branchInput?: { event: DoneEvent; value: unknown };
   failure?: { reason: unknown };
+  outputVerdict?: { event: DoneEvent; verdict: OutputVerdict };
 };
 type SlotContext = { run: RunState; slot: unknown };
 
@@ -48,11 +57,7 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     };
   }
 
-  function buildBranchTransitions(
-    branch: Branching,
-    source: number,
-    checkOutput: ((args: DoneArgs) => boolean) | undefined,
-  ) {
+  function buildBranchTransitions(branch: Branching, source: number) {
     function readInput({ context: { run }, event }: DoneArgs) {
       if (branch.mappers.length === 0) return event.output;
       if (run.branchInput?.event === event) return run.branchInput.value;
@@ -78,43 +83,64 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
           }
         : buildDoneTransition(branch.fallback, source, takeInput);
     return [
-      ...branch.arms.map((arm, index) => {
-        const guard = buildGuard(branch.segments, arm, readInput);
-        return {
-          ...buildDoneTransition(arm.edge, source, takeInput),
-          // Отказ прерывает выбор; все последующие плечи уже имеют вердикт успеха.
-          guard:
-            index === 0 && checkOutput
-              ? (args: DoneArgs) => checkOutput(args) && guard(args)
-              : guard,
-        };
-      }),
+      ...branch.arms.map((arm) => ({
+        ...buildDoneTransition(arm.edge, source, takeInput),
+        guard: buildGuard(branch.segments, arm, readInput),
+      })),
       fallback,
     ];
   }
 
-  const steps = graph.steps.map(({ checks, continuation }, source) => {
-    const checkOutput = checks.out ? buildOutputGuard(checks.out) : undefined;
-    const onDone =
-      'path' in continuation
-        ? buildBranchTransitions(continuation, source, checkOutput)
-        : [
-            {
-              ...buildDoneTransition(continuation, source),
-              ...(checkOutput && { guard: checkOutput }),
-            },
-          ];
-    return [
-      stateKey(source),
-      machineSetup.createStateConfig({
-        invoke: {
-          input: ({ context }) => context,
-          onDone,
-          src: stateKey(source),
-        },
-      }),
-    ] as const;
-  });
+  function buildInvalidOutTransition(
+    check: RegisteredCheck,
+    edge: Edge | undefined,
+    source: number,
+  ) {
+    const readVerdict = buildOutputCheck(check);
+    function readInvalidInput(args: DoneArgs) {
+      const verdict = readVerdict(args);
+      if (verdict.success) throw new Error('Expected invalid output');
+      return { diagnostics: verdict.diagnostics, input: args.context.slot };
+    }
+    const guard = (args: DoneArgs) => !readVerdict(args).success;
+    if (edge !== undefined)
+      return { ...buildDoneTransition(edge, source, readInvalidInput), guard };
+    return {
+      actions: machineSetup.assign((args) =>
+        failTransition(
+          args.context.run,
+          new PipeValidationError('out', readInvalidInput(args).diagnostics),
+        ),
+      ),
+      guard,
+      target: 'final',
+    };
+  }
+
+  const steps = graph.steps.map(
+    ({ checks, continuation, invalidOut }, source) => {
+      const ordinary =
+        'path' in continuation
+          ? buildBranchTransitions(continuation, source)
+          : [buildDoneTransition(continuation, source)];
+      const onDone = checks.out
+        ? [
+            buildInvalidOutTransition(checks.out, invalidOut, source),
+            ...ordinary,
+          ]
+        : ordinary;
+      return [
+        stateKey(source),
+        machineSetup.createStateConfig({
+          invoke: {
+            input: ({ context }) => context,
+            onDone,
+            src: stateKey(source),
+          },
+        }),
+      ] as const;
+    },
+  );
   const machine = machineSetup.createMachine({
     context: ({ input }) => input,
     initial: {
@@ -228,14 +254,16 @@ function buildGuard(
   };
 }
 
-function buildOutputGuard(check: RegisteredCheck) {
+function buildOutputCheck(check: RegisteredCheck) {
   return ({ context: { run }, event }: DoneArgs) => {
     if (run.failure) abortTransition();
+    if (run.outputVerdict?.event === event) return run.outputVerdict.verdict;
     try {
-      validateValue(check, 'out', event.output, (reason) => {
+      const verdict = runCheck(check, event.output, (reason) => {
         run.failure ??= { reason };
       });
-      return true;
+      run.outputVerdict = { event, verdict };
+      return verdict;
     } catch (reason) {
       return failTransition(run, reason);
     }
@@ -272,10 +300,13 @@ function runAction(
   const result = (async () => {
     if (run.failure) abortTransition();
     try {
-      if (check)
-        validateValue(check, 'in', slot, (reason) => {
+      if (check) {
+        const verdict = runCheck(check, slot, (reason) => {
           run.failure ??= { reason };
         });
+        if (!verdict.success)
+          throw new PipeValidationError('in', verdict.diagnostics);
+      }
       return await action(slot as never);
     } catch (reason) {
       run.failure ??= { reason };

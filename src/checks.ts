@@ -4,8 +4,6 @@ import { types } from 'node:util';
 
 import type { RegisteredCheck, RegisteredChecks } from './types.js';
 
-import { PipeValidationError } from './errors.js';
-
 export function readChecks(options: unknown): RegisteredChecks {
   if (options === undefined) return { in: undefined, out: undefined };
   if (!isObject(options)) throw new TypeError('Expected action options');
@@ -20,27 +18,29 @@ export function readChecks(options: unknown): RegisteredChecks {
   };
 }
 
-export function validateValue(
+export function runCheck(
   check: RegisteredCheck,
-  boundary: 'in' | 'out',
   value: unknown,
   registerFailure: (reason: unknown) => void,
-) {
+):
+  | { readonly diagnostics: unknown; readonly success: false }
+  | { readonly success: true } {
   if (check.format === 'standard') {
     const result = check.schema['~standard'].validate(value);
     assertSynchronous(result, registerFailure);
     const issues = result.issues;
-    if (issues !== undefined) throw new PipeValidationError(boundary, issues);
-    return;
+    return issues === undefined
+      ? { success: true }
+      : { diagnostics: issues, success: false };
   }
 
   if (check.format === 'function') {
     const { check: checkValue } = check;
     const result = checkValue(value);
     assertSynchronous(result, registerFailure);
-    if (result.success === false)
-      throw new PipeValidationError(boundary, result.diagnostics);
-    return;
+    return result.success === false
+      ? { diagnostics: result.diagnostics, success: false }
+      : { success: true };
   }
   assertNever(check);
 }
