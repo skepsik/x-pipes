@@ -191,6 +191,21 @@ g.then((x) => x.length, { out: check })
   .invalidOut()
   .map((v) => v.diagnostics.length)
   .end();
+const retried = g.then((x) => x.length, { out: check, retryOut: 1 });
+retried
+  .invalidOut()
+  .map(({ input, diagnostics }) => {
+    type Input = OK<Eq<typeof input, 'ok'>>;
+    type Diagnostics = OK<Eq<typeof diagnostics, string>>;
+    return diagnostics.length;
+  })
+  .end();
+retried
+  .map((value) => {
+    type Output = OK<Eq<typeof value, number>>;
+    return value;
+  })
+  .end();
 const badSource = pipe<number, number>();
 const callSchema = Object.assign(() => ({ success: true as const }), {
   '~standard': num['~standard'],

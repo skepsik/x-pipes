@@ -2831,3 +2831,90 @@ test('Проверка out на invoke.onDone выполняется один р
   assert.equal(checks.filter((value) => value === ready).length, 2);
   assert.equal(checks.filter((value) => value === last).length, 1);
 });
+
+test('Проверка out различает события перекрывающихся повторов с общими входом и результатом', async () => {
+  const input = {};
+  const output = {};
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const attempts = [];
+  const verdicts = new WeakMap();
+  const reads = [];
+
+  // A1, B1, B2, A2. Только B2 проходит проверку.
+  function validate(event) {
+    if (!verdicts.has(event)) {
+      assert.equal(event.output, output);
+      const n = reads.push(event);
+      verdicts.set(
+        event,
+        n === 3 ? { success: true } : { diagnostics: n, success: false },
+      );
+    }
+    return verdicts.get(event);
+  }
+
+  const machine = setup({
+    actors: {
+      step: fromPromise(async ({ input: context }) => {
+        assert.equal(context.slot, input);
+        attempts.push(context.remaining);
+        if (attempts.length === 2) {
+          paused.resolve();
+          await resume.promise;
+        }
+        return output;
+      }),
+    },
+  }).createMachine({
+    context: ({ input: slot }) => ({ remaining: 1, slot }),
+    initial: 'step',
+    output: ({ context }) => context.slot,
+    states: {
+      final: { type: 'final' },
+      step: {
+        invoke: {
+          input: ({ context }) => context,
+          onDone: [
+            {
+              actions: assign({
+                remaining: ({ context }) => context.remaining - 1,
+              }),
+              guard: ({ context, event }) =>
+                !validate(event).success && context.remaining > 0,
+              reenter: true,
+              target: 'step',
+            },
+            {
+              actions: assign({
+                slot: ({ context, event }) => ({
+                  diagnostics: validate(event).diagnostics,
+                  input: context.slot,
+                }),
+              }),
+              guard: ({ event }) => !validate(event).success,
+              target: 'final',
+            },
+            {
+              actions: assign({ slot: ({ event }) => event.output }),
+              target: 'final',
+            },
+          ],
+          src: 'step',
+        },
+      },
+    },
+  });
+
+  const start = () => toPromise(createActor(machine, { input }).start());
+  const first = start();
+  await paused.promise;
+  assert.equal(await start(), output);
+  assert.equal(reads.length, 3);
+  resume.resolve();
+  const invalid = await first;
+  assert.equal(invalid.input, input);
+  assert.equal(invalid.diagnostics, 4);
+  assert.deepEqual(attempts, [1, 0, 1, 0]);
+  assert.equal(reads.length, 4);
+});
