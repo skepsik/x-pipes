@@ -138,13 +138,52 @@ console.log(await graph.start('Where is the order?')) // "saved"
 console.log(await graph.start('How do I return it?')) // "queued"
 ```
 
+## Action checks
+
+`g.node()` and `.then()` accept an optional second argument. `ActionOptions` is the type of that object. It can set `in`, `out`, or both. `retryOut` is available together with `out` and counts extra attempts after the first.
+
+```ts
+import { pipe } from 'x-pipes'
+import { z } from 'zod'
+
+const g = pipe<string, number>()
+
+const count = g.node((text: string) => text.length, {
+  in: z.string().min(1),
+  out: z.number().gt(3),
+  retryOut: 1,
+})
+
+count
+  .invalidOut()
+  .map(({ input, diagnostics }) => {
+    console.log(input, diagnostics)
+    return 0
+  })
+  .end()
+
+count.end()
+
+g.map(text => text.trim()).to(count)
+
+const graph = g.compile()
+
+console.log(await graph.start('  hello  ')) // 5
+console.log(await graph.start('  hi  '))    // 0
+```
+
+`in` and `out` accept a Standard Schema V1 object, such as a Zod schema, or a synchronous function that returns `CheckResult`. A successful check keeps the original value, including the same object reference. The schema's parsed `value` is not passed on.
+
+`in` runs after the incoming mappers and before the action. A mismatch rejects the run with `PipeValidationError`. `out` runs after the action succeeds and before the usual continuation, including `.branchBy()`. Each extra attempt from `retryOut` calls the action again with the same input. After the last failed `out` check, `invalidOut()` receives `{ input, diagnostics }` when that edge is open. Otherwise the run rejects with `PipeValidationError`. Call `invalidOut()` as the first connector on the action output.
+
 ## API
 
 | Call | Effect |
 | --- | --- |
 | `pipe<In, Out>()` | Creates a graph builder with the specified input and output types. |
-| `g.node(action)` | Declares a node that several edges can enter. |
-| `.then(action)` | Connects the current edge to a new action and awaits its result. Use `g.node()` to declare an action that other edges can also enter. |
+| `g.node(action, options?)` | Declares a node that several edges can enter. The optional second argument can check the action input and output. |
+| `.then(action, options?)` | Connects the current edge to a new action and awaits its result. Use `g.node()` to declare an action that other edges can also enter. The optional second argument can check the action input and output. |
+| `.invalidOut()` | Opens a separate edge after the last failed `out` check, once the extra `retryOut` attempts are exhausted. With `retryOut` omitted or `0`, this is the first failed `out` check. The edge value is `{ input, diagnostics }`. Available only when `out` is set, and only as the first connector on that action output. |
 | `.map(fn)` | Transforms the value on the current edge. Passes the result on as is, including promises. |
 | `.to(node)` | Sends the edge to a node of the same graph. |
 | `.end()` | Sends the value to the graph output. |
@@ -165,9 +204,15 @@ Use `.branchBy('kind')` for a top-level field or `.branchBy('common.kind')` for 
 
 ## Execution and errors
 
-`compile()` throws synchronously when the assembly is incomplete. `start()` returns a promise even when every action returns a plain value. An exception thrown by an action, mapper, or predicate rejects that promise with the original reason.
+`compile()` throws synchronously when the assembly is incomplete. `start()` returns a promise even when every action returns a plain value. An exception thrown by an action, mapper, predicate, or check rejects that promise with the original reason.
 
-`PipeFailure`, `PipeRoutingError`, and `PipeEngineError` extend `PipeError`. An internal XState failure is wrapped in `PipeEngineError` with the original failure as its `cause`.
+`PipeFailure`, `PipeRoutingError`, `PipeValidationError`, and `PipeEngineError` extend `PipeError`. A failed `in` check, or a final `out` mismatch with no `invalidOut()` edge, rejects the run with `PipeValidationError`. `boundary` is `'in'` or `'out'`, and `cause` holds the check diagnostics. An internal XState failure is wrapped in `PipeEngineError` with the original failure as its `cause`.
+
+## Compatibility
+
+During initial development (0.x), minor releases may include breaking changes. These are documented in the release notes.
+
+Starting with 1.0.0, minor releases preserve the behavior and types of calls that match the previously declared signatures. Public functions may gain optional parameters.
 
 ## License
 
