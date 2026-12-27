@@ -29,3 +29,14 @@ export class PipeRoutingError extends PipeError {
     this.name = 'PipeRoutingError';
   }
 }
+
+export class PipeValidationError extends PipeError {
+  readonly boundary: 'in' | 'out';
+  declare cause: unknown;
+
+  constructor(boundary: 'in' | 'out', cause: unknown) {
+    super(`Validation failed at ${boundary}`, { cause });
+    this.name = 'PipeValidationError';
+    this.boundary = boundary;
+  }
+}

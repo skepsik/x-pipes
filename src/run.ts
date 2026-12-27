@@ -1,33 +1,53 @@
 import { createActor, fromPromise, setup } from 'xstate';
 
-import type { Branching, CompiledGraph, Edge, Operation } from './types.js';
+import type {
+  Branching,
+  CompiledGraph,
+  Edge,
+  Operation,
+  RegisteredCheck,
+} from './types.js';
 
-import { PipeEngineError, PipeFailure, PipeRoutingError } from './errors.js';
+import { runCheck } from './checks.js';
+import {
+  PipeEngineError,
+  PipeFailure,
+  PipeRoutingError,
+  PipeValidationError,
+} from './errors.js';
 
 type DoneArgs = { context: SlotContext; event: DoneEvent };
 type DoneEvent = { output?: unknown; type: string };
+type OutputVerdict =
+  | { readonly diagnostics: unknown; readonly success: false }
+  | { readonly success: true };
 type RunState = {
   branchInput?: { event: DoneEvent; value: unknown };
   failure?: { reason: unknown };
+  outputVerdict?: { event: DoneEvent; verdict: OutputVerdict };
 };
-type SlotContext = { run: RunState; slot: unknown };
+type SlotContext = { remaining: number; run: RunState; slot: unknown };
 
 export function buildStart<In, Out>(graph: CompiledGraph) {
   const actors = Object.fromEntries(
     graph.steps.map(
-      ({ action }, key) =>
+      ({ action, checks }, key) =>
         [
           stateKey(key),
           fromPromise(({ input }: { input: SlotContext }) =>
-            runAction(action, input),
+            runAction(action, checks.in, input),
           ),
         ] as const,
     ),
   );
-  const machineSetup = setup({
-    actors,
-    types: {},
-  });
+  const types: { context?: SlotContext; input?: SlotContext } = {};
+  const machineSetup = setup({ actors, types });
+
+  function enterTarget(edge: Edge, slot: unknown) {
+    return typeof edge.target === 'number'
+      ? { remaining: graph.steps[edge.target].checks.retryOut, slot }
+      : { slot };
+  }
 
   function buildDoneTransition(
     edge: Edge,
@@ -35,13 +55,12 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     readInput = ({ event }: DoneArgs) => event.output,
   ) {
     return {
-      actions: machineSetup.assign((args) => ({
-        slot: transferEdge(
+      actions: machineSetup.assign((args) =>
+        enterTarget(
           edge,
-          readInput(args as unknown as DoneArgs),
-          args.context.run as RunState,
+          transferEdge(edge, readInput(args), args.context.run),
         ),
-      })),
+      ),
       reenter: edge.target === source,
       target: stateKey(edge.target),
     };
@@ -66,11 +85,8 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
       branch.fallback === 'exhaustive'
         ? {
             actions: machineSetup.assign(({ context: { run } }) => {
-              delete (run as RunState).branchInput;
-              return failTransition(
-                run as RunState,
-                new PipeRoutingError(branch.path),
-              );
+              delete run.branchInput;
+              return failTransition(run, new PipeRoutingError(branch.path));
             }),
             target: 'final',
           }
@@ -84,28 +100,79 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
     ];
   }
 
+  function buildInvalidOutTransition(
+    check: RegisteredCheck,
+    edge: Edge | undefined,
+    source: number,
+  ) {
+    const readVerdict = buildOutputCheck(check);
+    function readInvalidInput(args: DoneArgs) {
+      const verdict = readVerdict(args);
+      if (verdict.success) throw new Error('Expected invalid output');
+      return { diagnostics: verdict.diagnostics, input: args.context.slot };
+    }
+    const guard = (args: DoneArgs) => !readVerdict(args).success;
+    if (edge !== undefined)
+      return { ...buildDoneTransition(edge, source, readInvalidInput), guard };
+    return {
+      actions: machineSetup.assign((args) =>
+        failTransition(
+          args.context.run,
+          new PipeValidationError('out', readInvalidInput(args).diagnostics),
+        ),
+      ),
+      guard,
+      target: 'final',
+    };
+  }
+
+  function buildRetryOutTransition(check: RegisteredCheck, source: number) {
+    const readVerdict = buildOutputCheck(check);
+    return {
+      actions: machineSetup.assign(({ context }) => ({
+        remaining: context.remaining - 1,
+      })),
+      guard: (args: DoneArgs) =>
+        !readVerdict(args).success && args.context.remaining > 0,
+      reenter: true,
+      target: stateKey(source),
+    };
+  }
+
   const steps = graph.steps.map(
-    ({ continuation }, source) =>
-      [
+    ({ checks, continuation, invalidOut }, source) => {
+      const ordinary =
+        'path' in continuation
+          ? buildBranchTransitions(continuation, source)
+          : [buildDoneTransition(continuation, source)];
+      const onDone = checks.out
+        ? [
+            buildRetryOutTransition(checks.out, source),
+            buildInvalidOutTransition(checks.out, invalidOut, source),
+            ...ordinary,
+          ]
+        : ordinary;
+      return [
         stateKey(source),
         machineSetup.createStateConfig({
           invoke: {
             input: ({ context }) => context,
-            onDone:
-              'path' in continuation
-                ? buildBranchTransitions(continuation, source)
-                : buildDoneTransition(continuation, source),
+            onDone,
             src: stateKey(source),
           },
         }),
-      ] as const,
+      ] as const;
+    },
   );
   const machine = machineSetup.createMachine({
     context: ({ input }) => input,
     initial: {
-      actions: machineSetup.assign(({ context }) => ({
-        slot: transferEdge(graph.entry, context.slot, context.run as RunState),
-      })),
+      actions: machineSetup.assign(({ context }) =>
+        enterTarget(
+          graph.entry,
+          transferEdge(graph.entry, context.slot, context.run),
+        ),
+      ),
       target: stateKey(graph.entry.target),
     },
     output: readSlot,
@@ -135,7 +202,9 @@ export function buildStart<In, Out>(graph: CompiledGraph) {
       }
 
       try {
-        const actor = createActor(machine, { input: { run, slot: input } });
+        const actor = createActor(machine, {
+          input: { remaining: 0, run, slot: input },
+        });
         stop = () => {
           actor.stop();
         };
@@ -213,6 +282,22 @@ function buildGuard(
   };
 }
 
+function buildOutputCheck(check: RegisteredCheck) {
+  return ({ context: { run }, event }: DoneArgs) => {
+    if (run.failure) abortTransition();
+    if (run.outputVerdict?.event === event) return run.outputVerdict.verdict;
+    try {
+      const verdict = runCheck(check, event.output, (reason) => {
+        run.failure ??= { reason };
+      });
+      run.outputVerdict = { event, verdict };
+      return verdict;
+    } catch (reason) {
+      return failTransition(run, reason);
+    }
+  };
+}
+
 function failTransition(run: RunState, reason: unknown): never {
   run.failure ??= { reason };
   // XState читает message исключения из гварда; исходная причина остаётся в прогоне.
@@ -235,10 +320,21 @@ function readSlot({ context }: { context: SlotContext }) {
   return context.slot;
 }
 
-function runAction(action: Operation, { run, slot }: SlotContext) {
+function runAction(
+  action: Operation,
+  check: RegisteredCheck | undefined,
+  { run, slot }: SlotContext,
+) {
   const result = (async () => {
     if (run.failure) abortTransition();
     try {
+      if (check) {
+        const verdict = runCheck(check, slot, (reason) => {
+          run.failure ??= { reason };
+        });
+        if (!verdict.success)
+          throw new PipeValidationError('in', verdict.diagnostics);
+      }
       return await action(slot as never);
     } catch (reason) {
       run.failure ??= { reason };
